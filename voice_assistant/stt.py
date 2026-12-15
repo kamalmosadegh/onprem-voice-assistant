@@ -12,9 +12,41 @@ Fallback order: faster-whisper -> whisper.cpp binary+model (if present)
 
 Streaming (spec §5.2): faster-whisper decodes segment-by-segment;
 :meth:`FasterWhisperSTT.transcribe_segments` yields each segment as it is
-decoded, with time-to-first-segment measured. True word-level streaming
-would need a chunked/partial-hypothesis layer on top (documented, not
-claimed here).
+decoded, with time-to-first-segment measured. :class:`PartialTranscriber`
+adds partial hypotheses while the caller is still speaking (decode of the
+buffer-so-far on a background thread, overlapping speech instead of the
+post-speech budget); the final transcript is still a full decode of the
+complete utterance -- partials are for speculative retrieval/UI, never
+spoken or answered from directly.
+
+Model-size / language defaults (latency lane, measured 2026-12-15 on the
+shared 1.5-CPU VM under load, 2.3 s Spanish question, language pinned):
+tiny ~1.1 s (mangles words: "igual es el horario de la crínica"),
+base ~1.5 s ("cual es el horario de la crínica al sábado" -- keywords
+intact, occasional word errors), small ~4.3 s (verbatim). On the 7.2 s
+demo utterance base and small were both near-verbatim (2.1 s vs 4.1 s).
+Default is therefore ``base``: the only size that can fit the 1-1.5 s
+budget on modest CPU while keeping retrieval keywords. Same-conditions
+A/B on this VM (2.3 s question, dead Ollama, pipeline TTFA, phrase
+cache disabled so repeats cannot flatter the number): before
+(small + auto-language + per-turn localhost probe + full-file TTS)
+~6.0 s to first audio / ~8.1 s full; after (base + pinned + breaker +
+sentence-streamed TTS) ~1.9 s TTFA (STT ~1.42 s + first TTS chunk
+~0.48 s); after with small ~3.9 s, tiny ~1.13 s. Add the 500 ms
+endpointing hangover for caller-perceived latency from speech end.
+This VM is a shared 1.5-CPU box under parallel load, so these are
+pessimistic vs dedicated employer hardware -- but on THIS machine the
+1.5 s target is met only by tiny, whose Spanish errors are above. Accuracy check on 5 Piper-Spanish questions through the RAG
+pipeline: base and small each answered 2/5, tiny 1/5 -- the remaining
+refusals were retrieval-threshold failures on near-verbatim transcripts,
+not STT errors, so the RAG gate is the bigger correctness bottleneck.
+Set ``VA_STT_MODEL=small`` when accuracy beats latency (names, numbers,
+appointment details) or on GPU/faster CPU; ``tiny`` only for keyword
+routing. Language is pinned to Spanish by default (``VA_STT_LANGUAGE``):
+auto-detection cost a measured extra ~0.8 s (tiny) to ~2.6 s (small) per
+utterance on this VM. Set ``VA_STT_LANGUAGE=auto`` for genuinely
+multilingual lines and pay that cost knowingly, or pass ``language=``
+per call when the caller's language is already known.
 
 Every call measures wall-clock ``latency_ms`` against the spec §5.1
 budget of 1-1.5 s end-of-speech to first audible response (STT is one
@@ -99,15 +131,31 @@ class FasterWhisperSTT:
 
     def __init__(self, model_size: str | None = None, device: str = "cpu",
                  compute_type: str = "int8",
-                 download_root: Path | str | None = None):
-        self.model_size = model_size or os.environ.get("VA_STT_MODEL", "small")
+                 download_root: Path | str | None = None,
+                 language: str | None = None,
+                 cpu_threads: int | None = None):
+        # Default "base", not "small": see module docstring for the
+        # measured size/latency/accuracy trade-off.
+        self.model_size = model_size or os.environ.get("VA_STT_MODEL", "base")
         self.device = device
         self.compute_type = compute_type
         self.download_root = Path(download_root) if download_root else default_model_dir()
+        # Pinned language by default ("es"); "auto" restores per-utterance
+        # detection at its measured latency cost.
+        self.language = language or os.environ.get("VA_STT_LANGUAGE", DEFAULT_LANGUAGE)
+        # 0 = CTranslate2 default. Measured on this VM: 1/2/4 threads were
+        # within noise of each other for base; exposed for bigger hardware.
+        self.cpu_threads = cpu_threads if cpu_threads is not None else int(
+            os.environ.get("VA_STT_CPU_THREADS", "0") or 0)
         self._model = None
         self._lock = threading.Lock()
         self.last_latency_ms: float | None = None
         self.last_first_segment_ms: float | None = None
+
+    def _resolve_language(self, language: str | None) -> str | None:
+        """Explicit arg wins; else pinned default; "auto" -> detection."""
+        chosen = language if language is not None else self.language
+        return None if (chosen or "").lower() == "auto" else chosen
 
     def is_available(self) -> bool:
         try:
@@ -129,8 +177,30 @@ class FasterWhisperSTT:
                 self._model = WhisperModel(
                     self.model_size, device=self.device,
                     compute_type=self.compute_type,
+                    cpu_threads=self.cpu_threads,
                     download_root=str(self.download_root))
             return self._model
+
+    def warm_up(self) -> float:
+        """Load the model + run a 0.5 s silent decode; returns elapsed ms.
+
+        First-turn model load measured ~2 s (tiny) to ~10 s (small, under
+        load) -- that cost belongs at startup, not on the first caller.
+        Safe to call repeatedly; subsequent calls are ~free.
+        """
+        start = time.perf_counter()
+        model = self._load()
+        try:
+            import numpy as np
+            segments, _ = model.transcribe(
+                np.zeros(8000, dtype=np.float32),
+                language=self._resolve_language(None), beam_size=1,
+                **_DECODE_KWARGS)
+            for _ in segments:
+                pass
+        except Exception:
+            pass  # load already done; a warm-up decode failure is not fatal
+        return (time.perf_counter() - start) * 1000.0
 
     def transcribe_segments(self, audio_path: str | Path,
                             language: str | None = None
@@ -142,7 +212,8 @@ class FasterWhisperSTT:
         model = self._load()
         start = time.perf_counter()
         segments, _info = model.transcribe(
-            str(path), language=language, beam_size=1, **_DECODE_KWARGS)
+            str(path), language=self._resolve_language(language),
+            beam_size=1, **_DECODE_KWARGS)
         for seg in segments:
             yield (TranscriptSegment(text=seg.text.strip(),
                                      start_s=float(seg.start),
@@ -150,16 +221,14 @@ class FasterWhisperSTT:
                                      confidence=None),
                    (time.perf_counter() - start) * 1000.0)
 
-    def transcribe_with_result(self, audio_path: str | Path,
-                               language: str | None = None) -> STTResult:
-        """Transcribe; ``language=None`` auto-detects (spec §4.2)."""
-        path = Path(audio_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Audio file not found: {path}")
+    def _decode(self, audio, language: str | None,
+                audio_path: str | None = None) -> STTResult:
+        """Shared decode for file paths and in-memory PCM (float32 16 kHz)."""
         model = self._load()
+        resolved = self._resolve_language(language)
         start = time.perf_counter()
         segments_iter, info = model.transcribe(
-            str(path), language=language, beam_size=1, **_DECODE_KWARGS)
+            audio, language=resolved, beam_size=1, **_DECODE_KWARGS)
         segments: list[TranscriptSegment] = []
         first_ms: float | None = None
         for seg in segments_iter:
@@ -172,23 +241,124 @@ class FasterWhisperSTT:
         latency = (time.perf_counter() - start) * 1000.0
         self.last_latency_ms = latency
         self.last_first_segment_ms = first_ms
-        detected = getattr(info, "language", None) or language or DEFAULT_LANGUAGE
+        detected = getattr(info, "language", None) or resolved or DEFAULT_LANGUAGE
         transcript = Transcript(
             text=" ".join(s.text for s in segments).strip(),
             language=detected,
             confidence=getattr(info, "language_probability", None),
             duration_s=getattr(info, "duration", None),
             segments=tuple(segments),
-            audio_path=str(path))
+            audio_path=audio_path)
         return STTResult(transcript=transcript, latency_ms=latency,
                          first_segment_ms=first_ms, engine=self.engine_name,
                          language=detected,
                          language_probability=getattr(
                              info, "language_probability", None))
 
+    def transcribe_with_result(self, audio_path: str | Path,
+                               language: str | None = None) -> STTResult:
+        """Transcribe a file. ``language=None`` uses the pinned default
+        (Spanish unless configured otherwise); pass ``"auto"`` for
+        per-utterance detection (spec §4.2, measurably slower)."""
+        path = Path(audio_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Audio file not found: {path}")
+        return self._decode(str(path), language, audio_path=str(path))
+
+    def transcribe_pcm16(self, pcm16: bytes, sample_rate: int = 16000,
+                         language: str | None = None) -> STTResult:
+        """Transcribe in-memory mono PCM16 without a temp file / decode.
+
+        Telephony frames (8 kHz SIP, resampled here) and VAD buffers feed
+        straight in; avoids WAV write + PyAV decode on the turn path.
+        """
+        return self._decode(pcm16_to_float32_16k(pcm16, sample_rate), language)
+
     def transcribe(self, audio_path: str | Path,
                    language: str | None = None) -> Transcript:
         return self.transcribe_with_result(audio_path, language).transcript
+
+
+def pcm16_to_float32_16k(pcm16: bytes, sample_rate: int = 16000):
+    """Mono PCM16 bytes -> float32 numpy array at 16 kHz (linear resample)."""
+    import numpy as np
+    samples = np.frombuffer(pcm16[: len(pcm16) - (len(pcm16) % 2)],
+                            dtype=np.int16).astype(np.float32) / 32768.0
+    if sample_rate == 16000 or samples.size == 0:
+        return samples
+    target = max(1, int(round(samples.size * 16000 / sample_rate)))
+    positions = np.linspace(0, samples.size - 1, target)
+    return np.interp(positions, np.arange(samples.size), samples).astype(np.float32)
+
+
+class PartialTranscriber:
+    """Partial hypotheses while the caller is still speaking.
+
+    Feed PCM16 frames as they arrive; once at least ``min_new_ms`` of new
+    audio has accumulated (and no decode is running), the buffer-so-far is
+    decoded on a background thread -- CPU that would otherwise idle during
+    speech. ``latest_partial`` is therefore ready for speculative
+    retrieval before endpointing fires. Honest limits: each partial
+    re-decodes the whole buffer (whisper has no incremental state), so on
+    a saturated CPU partials compete with the final decode; keep
+    ``min_new_ms`` >= 1000 on small machines. ``final()`` always decodes
+    the complete utterance -- partials are never answered from.
+    """
+
+    def __init__(self, stt: FasterWhisperSTT, sample_rate: int = 16000,
+                 min_new_ms: int = 1000, language: str | None = None):
+        self.stt = stt
+        self.sample_rate = sample_rate
+        self.min_new_bytes = sample_rate * 2 * min_new_ms // 1000
+        self.language = language
+        self._buffer = bytearray()
+        self._decoded_bytes = 0
+        self._lock = threading.Lock()
+        self._decoding = False
+        self.latest_partial: str = ""
+        self.partial_count = 0
+        self.last_partial_ms: float | None = None
+
+    def feed(self, pcm16: bytes) -> None:
+        with self._lock:
+            self._buffer.extend(pcm16)
+            due = (len(self._buffer) - self._decoded_bytes >= self.min_new_bytes
+                   and not self._decoding)
+            if due:
+                self._decoding = True
+                snapshot = bytes(self._buffer)
+        if due:
+            threading.Thread(target=self._decode_partial, args=(snapshot,),
+                             daemon=True, name="stt-partial").start()
+
+    def _decode_partial(self, snapshot: bytes) -> None:
+        try:
+            result = self.stt.transcribe_pcm16(
+                snapshot, self.sample_rate, language=self.language)
+            with self._lock:
+                self.latest_partial = result.transcript.text
+                self._decoded_bytes = len(snapshot)
+                self.partial_count += 1
+                self.last_partial_ms = result.latency_ms
+        except Exception:
+            pass  # a failed partial must never break the call; final() decides
+        finally:
+            with self._lock:
+                self._decoding = False
+
+    def final(self) -> STTResult:
+        """Full decode of everything fed so far (the authoritative text)."""
+        with self._lock:
+            snapshot = bytes(self._buffer)
+        return self.stt.transcribe_pcm16(
+            snapshot, self.sample_rate, language=self.language)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buffer.clear()
+            self._decoded_bytes = 0
+            self.latest_partial = ""
+            self.partial_count = 0
 
 
 class WhisperCppSTT:
@@ -255,9 +425,9 @@ class UnavailableSTT:
     transcribe_with_result = transcribe
 
 
-def create_stt(model_size: str | None = None):
+def create_stt(model_size: str | None = None, language: str | None = None):
     """Best real engine available: faster-whisper -> whisper.cpp -> error."""
-    fw = FasterWhisperSTT(model_size=model_size)
+    fw = FasterWhisperSTT(model_size=model_size, language=language)
     if fw.is_available():
         return fw
     cpp = WhisperCppSTT()

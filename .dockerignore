@@ -7,5 +7,7 @@ __pycache__
 .ruff_cache
 data/audio
 data/index
+data/models
 *.onnx
 *.bin
+*.part

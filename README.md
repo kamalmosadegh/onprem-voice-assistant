@@ -63,10 +63,10 @@ answer says so explicitly — the LLM is never asked to invent facts.
 | App DB + doc storage | `docker-compose.yml` (db service) | §2.8–2.9, M1 | PostgreSQL 16 + pgvector; documents on app volume |
 | Telephony / SIP / routing | `voice_assistant/telephony.py`, `routing.py` | M2, M4 | Adapter layer, file/console fakes, SIP shell; Asterisk/LiveKit integration unproven |
 | Classification / appointments / messaging | `classify.py`, `appointments.py`, `messaging.py` | M2, M4 | Modules exist; client calendar/messaging APIs still needed |
-| Dashboard (Spanish UI) | `voice_assistant/dashboard/` | §2.10, M5 | FastAPI app + inline offline UI; full metrics/tickets/RBAC/reports incomplete |
+| Dashboard (Spanish UI) | `voice_assistant/dashboard/` | §2.10, M5 | FastAPI app + inline offline UI; metrics/tickets/RBAC/reports implemented over seeded in-memory demo data (see Honest gaps) |
 | Docker deployment | `Dockerfile`, `docker-compose.yml` | §2.11, M1, M6 | app + ollama + postgres/pgvector; internal backend network, loopback-only publish |
 | VPN remote maintenance | `docs/security-privacy.md` | §2.12, §8 | WireGuard-only design, per-person keys, audit-logged |
-| Security / privacy | `docs/security-privacy.md` | §8 | No permanent recordings/transcripts by default; RBAC + audit-log design (not yet enforced) |
+| Security / privacy | `docs/security-privacy.md` | §8 | No permanent recordings/transcripts by default; demo-grade RBAC + audit log enforced per endpoint, production hardening still design-only (see Honest gaps) |
 | Hardware A/B/C | `docs/hardware.md` | §9 | 2–3 / 5 / scalable calls; every number labelled estimate vs measured |
 | Benchmarking | `docs/benchmarking.md` | §10 | Median/p95 latency, TTFA, STT WER, concurrency 1/3/5, resources |
 | Scalability / IP / warranty | `docs/proposal.md` | §11–13 | Modular extensions; full source delivery; ≥60-day warranty structure |
@@ -142,7 +142,7 @@ projects relicense (Piper did).
 | Whisper model weights (OpenAI) | STT models | MIT | |
 | Silero VAD / pysilero-vad | Voice activity | MIT / MIT | `vad` extra; onnxruntime MIT |
 | PyAV (`av`, `stt` extra) | Audio decode | BSD-3-Clause | **Bundles FFmpeg binaries — the FFmpeg build licence (LGPL, or GPL with GPL components) applies on redistribution; verify the wheel's FFmpeg config before shipping** |
-| Transitive deps (starlette, anyio, numpy, huggingface_hub, tokenizers, certifi, tqdm, …) | Runtime | MIT/BSD/Apache-2.0; certifi MPL-2.0, tqdm MPL-2.0+MIT | From installed venv metadata 2026-12-15; no lockfile yet — re-check at delivery. `[all]` also pulls torch/transformers via sentence-transformers (BSD/Apache-2.0) |
+| Transitive deps (starlette, anyio, numpy, huggingface_hub, tokenizers, certifi, tqdm, …) | Runtime | MIT/BSD/Apache-2.0; certifi MPL-2.0, tqdm MPL-2.0+MIT | From installed venv metadata 2026-12-15; lockfile: requirements.lock.txt (core+stt+tts+vad, pip-audit clean 2026-12-15). `[all]` also pulls torch/transformers via sentence-transformers (BSD/Apache-2.0) |
 | Piper engine (`piper-tts`, OHF-Voice/piper1-gpl) | TTS engine | **GPL-3.0-or-later** | Maintained Piper is GPL; original rhasspy/piper was MIT and is archived. Copyleft obligations apply on distribution — internal client use is fine, reselling a closed product needs legal review. Any "Piper = MIT" comment in code is outdated |
 | Piper voice `es_ES-sharvard-medium` | Spanish female TTS | Stated CC BY 3.0 (Sharvard corpus) | **Lineage risk:** reported fine-tuned from the Lessac voice whose data is non-commercial; verify before commercial use, or use Kokoro |
 | Piper voice `en_US-lessac-*` | English TTS | Lessac data: non-commercial | **Do not ship commercially** without replacing the voice |
@@ -189,38 +189,90 @@ OpenAI/ElevenLabs/Vapi/Retell dependency.
 
 ## Honest gaps
 
+Current state as of 2026-12-15. Test suite: 159 passing
+(`.venv/bin/python -m pytest tests/ -q`), including adversarial and
+boundary regression tests — but green tests here prove module
+behaviour on synthetic data, not a deployable phone system. The gaps
+below are the blockers, in the order a customer would hit them.
+
 - **Not production-ready.** Demo/scaffold state; M1–M6 in
   `docs/proposal.md` is the build plan, not a description of today.
-- **Measured on this dev VM only (2026-12-15, 1.5 CPU):** STT warm
-  ~5.7 s per ~4 s utterance (small model, int8) — the 1–1.5 s target
-  is NOT met here; TTS first chunk 542 ms, full sentence 1.8 s;
-  RAG retrieval+extractive answer ~1–2 ms. No median/p95, voice-quality,
-  or 5-concurrent result on client hardware exists yet.
-- **SIP unproven.** No real call through a client PBX/trunk yet; NAT,
-  codecs, DTMF, transfers, and PBX quirks are the riskiest unknowns.
-  Fake/file adapters are the demo path.
+- **Latency: measured on this dev VM only (2026-12-15, 1.5 CPU), and
+  the target is NOT met.** STT stage alone: **~4.7 s with the `small`
+  Whisper model, ~1.9 s with `tiny`** per short utterance — before
+  retrieval, LLM, and TTS are added, so end-of-speech → first audio
+  is worse than either number. The 1–1.5 s target (§6.1) is not met
+  on this hardware with `small`, and `tiny` trades Spanish accuracy
+  for speed (WER unmeasured). Also measured same VM: TTS first chunk
+  542 ms, full sentence 1.8 s; RAG retrieval+extractive answer
+  ~1–2 ms. No median/p95, no time-to-first-audio, no WER, no
+  voice-quality panel, and no 1/3/5-concurrent result on client
+  hardware exists yet (`docs/benchmarking.md`). Do not quote these
+  VM numbers as customer-hardware performance.
+- **SIP is a stub, not an integration.** `SipAdapter`
+  (`voice_assistant/telephony.py`) refuses explicitly: unconfigured →
+  `SipNotConfiguredError` with no network attempt; configured →
+  `NotImplementedError` at the `TODO(sip-integration)` block.
+  Registration, RTP media, codecs, DTMF, transfers, NAT traversal,
+  and PBX quirks are all unimplemented and unproven — no real call
+  has ever gone through this code. Fake/file/console adapters are
+  the only working transports, and the tests only pin the refusal
+  paths and the call state machine (`docs/telephony.md`).
+- **Voice licence risk (Piper GPL) + Kokoro plan.** The maintained
+  Piper engine is **GPL-3.0-or-later** (not MIT; the MIT original is
+  archived), the `es_ES-sharvard-medium` voice has a reported
+  fine-tune lineage from non-commercial Lessac data, and
+  `en_US-lessac-*` must not ship commercially (see licence
+  inventory). Plan: move TTS to **Kokoro-82M (Apache-2.0)** with the
+  `ef_dora` Spanish voice as the licence-clean default. That engine
+  is **wired in** (VA_TTS_PROVIDER=auto prefers Kokoro ef_dora; Piper is explicit GPL fallback) — model files download separately, see setup
+  this repo — and `ef_dora` is neutral Spanish, not a Spain accent,
+  so a native-listener quality test is still required before it can
+  replace Piper. Until then, commercial distribution of the Piper
+  stack needs legal review; internal client use is the safe scope.
+- **Models live outside the repo; a fresh clone cannot speak until
+  they are downloaded.** No model weights are tracked in git
+  (`.gitignore` excludes `*.onnx`/`*.bin` and `data/models/`).
+  Whisper models and Piper voices sit in
+  `~/workspace/tools/whisper-models` / `~/workspace/tools/piper-voices`
+  on this dev machine (or `$VA_PIPER_VOICES_DIR` / `data/models/`
+  when fetched by `setup.sh`), and LLM weights live in the Ollama
+  volume. First run on a new machine therefore needs internet once
+  (images + several hundred MB of models) before it can speak;
+  offline operation starts only after that download. Packaging is
+  still thin: no CI, transitive licences were re-checked by hand
+  (see inventory), and the wheel/Docker image build is not covered
+  by an automated test.
+- **Deployment security is demo-grade.** Auth exists and is enforced
+  per endpoint (PBKDF2 hashes, 8 h bearer sessions, RBAC, login
+  rate-limit 10 failures/5 min, audit log, 401-vs-403 split — all
+  test-covered), but accounts are **seeded demo users held in
+  memory**, sessions and dashboard data do not survive a restart,
+  there is no TLS in the app, no security-headers/CORS middleware,
+  no MFA/SSO, and `docker-compose.yml` ships placeholder DB
+  passwords that must be replaced. Compose does publish the
+  dashboard to host loopback only and keeps ollama/db on an internal
+  network — keep it that way: **localhost/VPN only** until production
+  identity (client IdP), persistent storage, TLS reverse proxy, and
+  secret management land (`docs/security-privacy.md`). No automated
+  test guards the compose/Dockerfile invariants (loopback publish,
+  internal network, non-root user), so a careless edit could expose
+  the demo silently.
 - **Streaming/barge-in partial.** Segment/sentence streaming exists in
   engine modules; live-call interruption behaviour is unproven.
-- **Spanish defaults aligned, embeddings not.** Code defaults are now
+- **Spanish defaults aligned, embeddings not.** Code defaults are
   Spanish (`VA_STT_LANGUAGE=es`, `es_ES-sharvard-medium`, qwen2.5:7b);
   the embedding default is still English-centric MiniLM (BGE-M3 is the
   production target) and an English sample corpus ships alongside the
-  Spanish one. Piper voice files are not downloaded by `start.sh`
-  (expected in `$VA_PIPER_VOICES_DIR`); STT needs the `[stt]` extra.
-- **Voice licence risk.** Piper engine is GPL-3.0 (not MIT); the
-  es_ES voice's fine-tune lineage and the English Lessac voice are
-  commercial-use risks (see inventory). Kokoro `ef_dora` is the clean
-  fallback; native-listener quality test still required either way.
-- **Auth is demo-grade:** PBKDF2 hashes, bearer sessions (8 h), RBAC
-  enforced per endpoint, login rate-limit (10 failures/5 min), audit
-  log — but accounts are seeded demo users in memory. Production needs
-  the client's IdP (SSO/LDAP) behind VPN and persistent storage;
-  dashboard must stay on localhost/VPN until then.
+  Spanish one.
 - **Appointments/messaging** need the client's calendar/messaging API
-  specs (not visible in the posting; discovery item).
+  specs (not visible in the posting; discovery item). CalDAV sync and
+  real message delivery are explicit stubs that refuse rather than fake.
 - **Model quality is hardware-bound.** A 7–14B local model is weaker
   than frontier cloud models; RAG grounding + honest "cannot confirm"
-  + human escalation are the mitigation, not a cure.
+  + human escalation are the mitigation, not a cure. The injection
+  filter is a denylist: a false fact planted as a plain sentence in a
+  client document is indistinguishable from a true one.
 - **Recording/consent law** (GDPR/LOPDGDD, Spain) is the client's legal
   responsibility; default design stores no permanent recordings or
   transcripts.

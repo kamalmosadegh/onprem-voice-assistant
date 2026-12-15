@@ -102,6 +102,12 @@ dispatching, so the behaviour is exercised by tests.
 
 ## SIP layer (stub, by design)
 
+Status 2026-12-15: still a stub. No real call, registration, or RTP
+media has ever run through this code; tests pin only the refusal
+paths and the state machines below. NAT, codecs, DTMF, transfers,
+and PBX quirks remain completely unproven until a stack is wired
+and tested against a real PBX/trunk.
+
 `SipAdapter` is config-driven and honest about what it cannot do yet:
 
 | Situation | Behaviour |

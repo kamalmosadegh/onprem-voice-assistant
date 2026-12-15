@@ -277,9 +277,17 @@ def _read_zip_member(archive: zipfile.ZipFile, name: str) -> bytes:
 
 
 def _parse_xml(xml_bytes: bytes):
-    if b"<!DOCTYPE" in xml_bytes[:4096] or b"<!ENTITY" in xml_bytes[:4096]:
-        raise DocumentParseError(
-            "Refusing to ingest: XML declares DOCTYPE/ENTITY (XXE guard).")
+    # Scan the WHOLE document, not a prefix: padding with a long comment
+    # or whitespace before the DOCTYPE used to push it past a 4 KiB
+    # window and bypass the guard. Also scan a NUL-stripped copy so a
+    # UTF-16 encoded DOCTYPE (``<\x00!\x00D\x00...``) is caught too.
+    # Raw ``<!DOCTYPE`` cannot appear in escaped text content, so a
+    # whole-document scan has no false positives on legitimate docx/xlsx.
+    for candidate in (xml_bytes, xml_bytes.replace(b"\x00", b"")):
+        upper = candidate.upper()
+        if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+            raise DocumentParseError(
+                "Refusing to ingest: XML declares DOCTYPE/ENTITY (XXE guard).")
     return ElementTree.fromstring(xml_bytes)
 
 

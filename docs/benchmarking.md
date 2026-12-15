@@ -8,9 +8,18 @@ measured number, and validate the spec targets honestly:
 - Spanish-first quality: STT accuracy, natural female Spain-Spanish
   voice, names/dates/numbers spoken correctly (§4)
 
-**Current state: nothing has been measured yet.** No number from this
-project may be presented as measured until produced by this method and
-recorded with its hardware, models, and date.
+**Current state: stage timings measured on the dev VM only
+(2026-12-15, 1.5 CPU); the full method below has not been run.**
+STT stage per short utterance: **~4.7 s (`small` Whisper model),
+~1.9 s (`tiny`)** — STT alone, before retrieval/LLM/TTS, so
+time-to-first-audio is worse than either number and the 1–1.5 s
+target is **not met** on this hardware. Also same VM: TTS first
+chunk 542 ms, full sentence 1.8 s; RAG retrieval+extractive answer
+~1–2 ms. These are single-machine stage timings, not median/p95
+TTFA, not WER, not concurrency, and not client hardware — no number
+from this project may be presented as customer performance until
+produced by this method and recorded with its hardware, models, and
+date.
 
 ## Definitions (fix these before measuring anything)
 
@@ -95,7 +104,7 @@ callers actually complain about.
 
 | Date | Hardware | Models (LLM/STT/TTS/embed) | Dataset | Concurrency | TTFA median | TTFA p95 | WER es | Completion | Peak VRAM/RAM | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
-| _none yet_ | | | | | | | | | | |
+| 2026-12-15 | Dev VM, 1.5 CPU (not client hardware) | STT `small` / `tiny`; Piper TTS; TF-IDF RAG | ad-hoc short utterance | 1 | _not measured_ | _not measured_ | _not measured_ | _not measured_ | _not measured_ | Stage timings only: STT ~4.7 s (`small`), ~1.9 s (`tiny`); TTS first chunk 542 ms, full sentence 1.8 s; RAG ~1–2 ms. Target 1–1.5 s TTFA not met. |
 
 Rules:
 

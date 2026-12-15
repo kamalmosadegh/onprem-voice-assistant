@@ -8,10 +8,23 @@ Default: **no permanent full recordings or transcripts** — Spanish
 summaries + structured data only; synthetic test data (§8.3).
 
 > Honest current state: this is the design for the production build.
-> The present demo scaffold has **no dashboard authentication, no RBAC,
-> no audit log, and no retention enforcement yet**; it binds to localhost
-> and must not be exposed to a network as-is. Items below are marked
-> [design] unless already true in code/compose.
+> Implemented today (demo-grade, test-covered): dashboard login with
+> PBKDF2 password hashes, 8 h bearer sessions (expiry, logout
+> invalidation, and deactivated-user rejection all return 401),
+> server-side RBAC per endpoint (401 unauthenticated vs 403 wrong
+> role), login rate-limit (10 failures/5 min → 429), audit log, SSRF /
+> zip-bomb / XXE guards on document ingestion, and compose publishing
+> the dashboard to host loopback only with ollama/db on an internal
+> network. **Not** implemented: accounts are seeded demo users held
+> in memory (sessions and dashboard data die on restart), no TLS in
+> the app, no security-headers/CORS middleware, no MFA/SSO/LDAP, no
+> Argon2id, no retention purge job, and `docker-compose.yml` still
+> carries placeholder DB passwords that must be replaced before any
+> real deployment. It must stay on localhost/VPN and must not be
+> exposed to a network as-is. No automated test guards the
+> compose/Dockerfile invariants (loopback publish, internal network,
+> non-root user). Items below are marked [design] unless already true
+> in code/compose.
 
 ## Data inventory & minimisation
 

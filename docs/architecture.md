@@ -71,10 +71,15 @@ alongside these, not a breaking change to them.
 
 ## Latency budget (targets, not measurements)
 
-Nothing has been measured yet. These are design targets for a
-mid-range CPU-only box with small models, to be replaced by measured
-numbers from `Turn.latencies` on target hardware before any customer
-claim is made:
+Measured so far only on the dev VM (2026-12-15, 1.5 CPU): STT stage
+~4.7 s per short utterance with the `small` Whisper model and
+~1.9 s with `tiny` — the STT target below is **not met** on this
+hardware, and end-of-speech → first audio adds retrieval, LLM, and
+TTS on top. TTS first chunk 542 ms; RAG retrieval ~1–2 ms. The table
+remains design targets for a mid-range CPU-only box with small
+models, to be replaced by measured median/p95 numbers from
+`Turn.latencies` on target hardware before any customer claim is
+made (method: `docs/benchmarking.md`):
 
 | Stage | Target | Main lever |
 |---|---|---|
@@ -94,13 +99,27 @@ aloud than formatted text.
 - `transcribe(audio_path) -> Transcript`, WAV in. Fill `segments` and
   `confidence` when the engine provides them; `language` defaults "en".
 - Model/device from `Settings.stt_model` / `stt_device`. Load the model
-  once at startup, not per call.
+  once at startup, not per call. Weights are not in the repo
+  (expected under `~/workspace/tools/whisper-models` on the dev
+  machine); measured on that VM (1.5 CPU): ~4.7 s/utterance `small`,
+  ~1.9 s `tiny`.
 
 ### TTS (`tts.py`, owner: TTS engineer)
 - `synthesize(text, out_path) -> Path`. Strip markdown/citations from
   the text before speaking; citations are for the dashboard, not the
   caller's ear. Match the sample rate the telephony adapter expects
   (agree on 16 kHz WAV mono unless the SIP stack dictates otherwise).
+- Licence blocker: the wired engine is Piper, whose maintained
+  release is **GPL-3.0-or-later**, and the `es_ES-sharvard-medium`
+  voice has a reported non-commercial fine-tune lineage (README
+  licence inventory). Plan: add a **Kokoro-82M (Apache-2.0)**
+  engine behind the same interface with the `ef_dora` voice as the
+  licence-clean default. Not implemented yet — no Kokoro code or
+  dependency in the repo — and `ef_dora` is neutral Spanish, not a
+  Spain accent, so it needs a native-listener test before replacing
+  Piper. Voice/model files live outside the repo
+  (`~/workspace/tools/piper-voices`, `$VA_PIPER_VOICES_DIR`); a fresh
+  clone has no voices until they are placed manually.
 
 ### LLM (`llm.py`, owner: LLM/RAG engineer)
 - `chat(messages) -> LLMResponse` against any OpenAI-compatible local
@@ -118,9 +137,13 @@ aloud than formatted text.
   `rag_documents_dir` on the customer's disk — that is the privacy story.
 
 ### Telephony (`telephony.py`, owner: telephony engineer)
-- Implements `TelephonyAdapter`: SIP registration, call handling,
-  utterance capture, playback, hangup. Empty `VA_SIP_*` config means
-  disabled; the demo then runs on a fake adapter feeding WAV files.
+- `SipAdapter` is a **stub**: it implements the `TelephonyAdapter`
+  shape but refuses explicitly (`SipNotConfiguredError` when
+  unconfigured, `NotImplementedError` at the `TODO(sip-integration)`
+  block when configured). SIP registration, RTP media, utterance
+  capture, playback, DTMF, and hangup are not wired; empty `VA_SIP_*`
+  config means disabled and the demo runs on fake/file/console
+  adapters feeding WAV files. No real call has gone through it.
 - Biggest unknowns: NAT, codecs (G.711 vs Opus), PBX quirks. Test
   against a local Asterisk/FreeSWITCH early; do not discover this at
   the customer site.
@@ -130,8 +153,11 @@ aloud than formatted text.
   localhost by default. Views: live/recent turns with transcript,
   answer, citations, per-stage latency; document upload/list for RAG;
   health/config summary with secrets redacted.
-- No auth in the demo — say so in the UI footer, and never bind
-  `0.0.0.0` by default.
+- Demo-grade auth is implemented (PBKDF2, 8 h bearer sessions, RBAC,
+  login rate-limit, audit log) over seeded in-memory demo users; it
+  is not production identity. Never bind `0.0.0.0` by default, and
+  keep the dashboard on localhost/VPN until TLS + client IdP land
+  (`docs/security-privacy.md`).
 
 ## Failure modes worth designing for
 
@@ -152,7 +178,7 @@ aloud than formatted text.
 | No `pydantic-settings` | Core deps stay at four free libs | Config grows file/TOML sources |
 | OpenAI-compatible LLM API | One client for Ollama/llama.cpp/vLLM | A needed feature is server-specific |
 | Utterance-at-a-time turns | Simplest correct demo; measurable stages | Customers demand barge-in |
-| Localhost dashboard, no auth | Demo scope, zero budget | Any network exposure is planned |
+| Localhost dashboard, demo-grade auth | Demo scope, zero budget; seeded in-memory users, no TLS | Any network exposure is planned (then: client IdP + TLS + persistent store) |
 
 ## Testing strategy
 

@@ -33,7 +33,9 @@ CREDENTIALS = {
 @pytest.fixture(scope="module")
 def client() -> TestClient:
     # Ollama a un puerto cerrado: respuesta rápida y determinista en tests.
-    return TestClient(create_app(ollama_url="http://127.0.0.1:9/v1"))
+    return TestClient(create_app(demo_accounts=True,
+                                 ollama_url="http://127.0.0.1:9/v1"),
+                      base_url="http://127.0.0.1")
 
 
 @pytest.fixture(scope="module")
@@ -114,7 +116,8 @@ def test_ask_rejects_empty_question(client: TestClient) -> None:
 
 def test_demo_mode_is_labelled() -> None:
     demo_client = TestClient(create_app(demo=True, rag=None, tts=None,
-                                        ollama_url="http://127.0.0.1:9/v1"))
+                                        ollama_url="http://127.0.0.1:9/v1"),
+                             base_url="http://127.0.0.1")
     body = demo_client.post(
         "/api/ask", json={"text": "¿Cuál es el horario de atención?"}).json()
     assert body["mode"] == "demo"
@@ -123,7 +126,8 @@ def test_demo_mode_is_labelled() -> None:
 
 
 def test_tts_unavailable_is_clear_503() -> None:
-    no_tts = TestClient(create_app(tts=None, ollama_url="http://127.0.0.1:9/v1"))
+    no_tts = TestClient(create_app(tts=None, ollama_url="http://127.0.0.1:9/v1"),
+                        base_url="http://127.0.0.1")
     response = no_tts.post("/api/tts", json={"text": "Hola, buenos días."})
     assert response.status_code == 503
     assert "TTS" in response.json()["detail"]
@@ -141,7 +145,8 @@ def test_injected_rag_and_tts_are_used() -> None:
             return b"RIFF" + b"\x00" * 40  # cabecera WAV mínima
 
     fake_client = TestClient(create_app(
-        rag=FakeRag(), tts=FakeTts(), ollama_url="http://127.0.0.1:9/v1"))
+        rag=FakeRag(), tts=FakeTts(), ollama_url="http://127.0.0.1:9/v1"),
+        base_url="http://127.0.0.1")
     body = fake_client.post("/api/ask", json={"text": "¿Pregunta?"}).json()
     assert body["mode"] == "real" and body["citations"][0]["source"] == "doc.md"
     audio = fake_client.post("/api/tts", json={"text": "Hola."})
@@ -275,7 +280,7 @@ def test_appointments_create_conflict_and_confirm(
         assert field in first, field
 
     payload = {"client_name": "Cliente Prueba", "service": "Consulta",
-               "department": "Ventas", "starts_at": "2030-01-07T10:00:00Z",
+               "department": "Recepción", "starts_at": "2030-01-07T10:00:00Z",
                "duration_min": 30}
     created = client.post("/api/appointments", headers=headers, json=payload)
     assert created.status_code == 201
@@ -310,7 +315,8 @@ def test_kb_admin_affects_answers(client: TestClient, tokens: dict) -> None:
                          json={"text": "¿Qué es el procedimiento zorblax?"}).json()
     assert before["no_source"] is True
 
-    approved = client.patch(f"/api/kb/{doc_id}", headers=headers,
+    approved = client.patch(f"/api/kb/{doc_id}",
+                            headers=auth(tokens, "admin"),
                             json={"status": "active"})
     assert approved.json()["status"] == "active"
     assert approved.json()["version"] >= 2

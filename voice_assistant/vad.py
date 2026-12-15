@@ -11,12 +11,15 @@ Both consume 16 kHz mono PCM16 frames (telephony resamples 8 kHz SIP
 audio to 16 kHz before this stage).
 
 Endpointing: :class:`Endpointer` turns per-frame speech/silence into
-``speech_start`` / ``speech_end`` events. ``silence_ms`` (default 600 ms)
-is the dominant term in end-of-speech -> first-audio latency (spec §5.1
-budget 1-1.5 s): 600 ms endpoint + ~200-400 ms STT (small model, short
-utterance) + LLM first tokens + ~100-300 ms Piper first sentence chunk.
-Lower ``silence_ms`` trades premature cut-offs for latency; 500-700 ms is
-the usual telephony sweet spot.
+``speech_start`` / ``speech_end`` events. ``silence_ms`` (default 500 ms)
+is a dominant term in end-of-speech -> first-audio latency (spec §5.1
+budget 1-1.5 s): 500 ms endpoint + STT + answer + Piper first chunk.
+Lower ``silence_ms`` trades premature cut-offs (callers who pause
+mid-sentence get interrupted) for latency; 500-700 ms is the usual
+telephony sweet spot and 500 is its latency-favouring end, chosen
+because every 100 ms here is ~7% of the whole 1.5 s budget. Raise it
+per-deployment if cut-off complaints appear; partial STT (stt.py)
+overlaps the wait either way.
 
 Barge-in (spec §5.2): :class:`BargeInDetector` runs VAD on the caller
 channel while TTS audio is playing; ``min_speech_ms`` of sustained caller
@@ -174,7 +177,7 @@ class Endpointer:
     """Frame VAD -> speech_start / speech_end events (endpointing)."""
 
     vad: object = field(default_factory=create_vad)
-    silence_ms: int = 600        # end-of-speech hangover (latency budget)
+    silence_ms: int = 500        # end-of-speech hangover (latency budget)
     min_speech_ms: int = 120     # ignore clicks/coughs shorter than this
     frame_ms: int = FRAME_MS
     _in_speech: bool = False

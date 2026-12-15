@@ -192,7 +192,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button class="btn" type="submit" data-i18n="sign_in">Iniciar sesión</button>
       <div class="error" id="login-error" role="alert"></div>
     </form>
-    <div class="demo-accounts">
+    <div class="demo-accounts" id="demo-accounts">
       <h2 data-i18n="demo_accounts">Cuentas de demostración (datos sintéticos)</h2>
       <div id="demo-account-list"></div>
     </div>
@@ -447,6 +447,7 @@ function canWrite(kind){
     tickets:["super_admin","admin","dept_manager","operator"],
     appointments:["super_admin","admin","dept_manager","operator"],
     kb:["super_admin","admin","dept_manager"],
+    kb_approve:["super_admin","admin"],
     departments:["super_admin","admin"],
     settings:["super_admin","admin"],
     export:["super_admin","admin","dept_manager","operator"]
@@ -827,9 +828,9 @@ function viewKb(el){
         var actions = "";
         if (canWrite("kb")){
           actions = '<div class="row-actions">' +
-            (d.status==="pending" ?
+            (d.status==="pending" && canWrite("kb_approve") ?
               '<button class="btn ghost small" data-kb-approve="' + d.id + '">' + t("approve") + "</button>" : "") +
-            (d.status!=="active" && d.status!=="pending" ?
+            (d.status!=="active" && d.status!=="pending" && canWrite("kb_approve") ?
               '<button class="btn ghost small" data-kb-activate="' + d.id + '">' + t("activate") + "</button>" : "") +
             (d.status==="active" ?
               '<button class="btn ghost small" data-kb-deactivate="' + d.id + '">' + t("deactivate") + "</button>" : "") +
@@ -1246,14 +1247,15 @@ function viewAudit(el){
 }
 
 /* ================= acceso ================= */
-var DEMO_ACCOUNTS = [
-  ["superadmin@demo.local","demo-superadmin","super_admin"],
-  ["admin@demo.local","demo-admin","admin"],
-  ["responsable@demo.local","demo-responsable","dept_manager"],
-  ["operador@demo.local","demo-operador","operator"],
-  ["lectura@demo.local","demo-lectura","read_only"]
-];
+/* Las cuentas demo NO van incrustadas: el servidor inyecta la lista solo
+   si VA_DEMO_ACCOUNTS=1 (y nunca en producción); si no, queda vacía y la
+   sección se oculta. */
+var DEMO_ACCOUNTS = __VA_DEMO_ACCOUNTS__;
 function renderDemoAccounts(){
+  if (!DEMO_ACCOUNTS.length) {
+    document.getElementById("demo-accounts").style.display = "none";
+    return;
+  }
   document.getElementById("demo-account-list").innerHTML = DEMO_ACCOUNTS.map(function(a){
     return '<button type="button" data-email="' + a[0] + '" data-password="' + a[1] + '">' +
       "<span>" + esc(label("role", a[2])) + '</span><span class="mono">' + esc(a[0]) + "</span></button>";

@@ -20,13 +20,22 @@ dependencies = [
 
 [project.optional-dependencies]
 stt = ["faster-whisper>=1.0", "av>=12,<16"]
-tts = ["piper-tts>=1.2"]
+# TTS default: Kokoro-82M (Apache-2.0 weights/voice) run directly on
+# onnxruntime (MIT) + numpy (BSD-3). Model files are downloaded once
+# separately (see voice_assistant/tts.py). Deliberately NOT the
+# kokoro-onnx package: it pulls phonemizer/espeak-ng (GPL-3.0).
+tts = ["onnxruntime>=1.20", "numpy>=1.26"]
+# Optional Piper fallback ONLY. WARNING: piper-tts is GPL-3.0-or-later
+# and Piper voice datasets carry per-voice licences (es_ES-sharvard not
+# cleared for commercial sale). Never bundle commercially without GPL
+# compliance / licence review; commercial delivery uses the tts extra.
+tts-piper = ["piper-tts>=1.2"]
 embeddings = ["sentence-transformers>=2.7"]
 rag = ["sentence-transformers>=2.7", "faiss-cpu>=1.8", "pypdf>=4.0"]
 vad = ["pysilero-vad>=3.0"]
 all = [
     "faster-whisper>=1.0", "av>=12,<16",
-    "piper-tts>=1.2",
+    "onnxruntime>=1.20", "numpy>=1.26",
     "sentence-transformers>=2.7",
     "faiss-cpu>=1.8",
     "pypdf>=4.0",

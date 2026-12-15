@@ -10,9 +10,12 @@ completas; cada llamada conserva solo el resumen en español y datos
 estructurados. El almacén es en memoria (se resiembra al reiniciar): es el
 punto de integración donde en producción se conectaría PostgreSQL local.
 
-Autenticación: stub local de demostración con contraseñas con hash
-PBKDF2-HMAC-SHA256 y sal por usuario. Las cuentas demo se muestran en la
-pantalla de acceso; en producción se sustituiría por el proveedor de
+Autenticación: stub local con contraseñas con hash PBKDF2-HMAC-SHA256 y
+sal por usuario. Las cuentas demo están DESACTIVADAS por defecto: solo se
+siembran con ``VA_DEMO_ACCOUNTS=1`` (o ``VA_DASHBOARD_DEMO=1``) y nunca en
+modo producción (``VA_ENV=prod``). Para un despliegue real sin demo, cree
+el primer administrador con ``VA_ADMIN_EMAIL`` + ``VA_ADMIN_PASSWORD``
+(mín. 12 caracteres); en producción se sustituiría por el proveedor de
 identidad de la empresa (SSO/LDAP) detrás de la VPN.
 """
 
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import random
 import secrets
 import threading
@@ -61,15 +65,35 @@ def can(role: str, permission: str) -> bool:
     return role in PERMISSIONS.get(permission, set())
 
 
-# Cuentas demo (solo demostración; cambiar/eliminar en producción).
+# Cuentas demo: DESACTIVADAS por defecto (ver demo_accounts_enabled).
+# Solo se siembran con opt-in explícito y nunca en producción.
 DEMO_USERS = [
     # email, contraseña demo, nombre, rol, departamento
     ("superadmin@demo.local", "demo-superadmin", "Lucía Ferrer", "super_admin", None),
     ("admin@demo.local", "demo-admin", "Marco Ruiz", "admin", None),
     ("responsable@demo.local", "demo-responsable", "Carmen Vidal", "dept_manager", "Citas"),
     ("operador@demo.local", "demo-operador", "Diego Sanz", "operator", "Recepción"),
-    ("lectura@demo.local", "demo-lectura", "Ana Beltrán", "read_only", None),
+    # read_only tiene departamento propio: su alcance es ese departamento (§8).
+    ("lectura@demo.local", "demo-lectura", "Ana Beltrán", "read_only", "Citas"),
 ]
+
+_TRUE_VALUES = ("1", "true", "yes", "on")
+
+
+def production_mode(environ: dict | None = None) -> bool:
+    """Modo producción: ``VA_ENV=prod|production`` o ``VA_PROD=1``."""
+    env = os.environ if environ is None else environ
+    return (env.get("VA_ENV", "").strip().lower() in ("prod", "production")
+            or env.get("VA_PROD", "").strip().lower() in _TRUE_VALUES)
+
+
+def demo_accounts_enabled(environ: dict | None = None) -> bool:
+    """Opt-in explícito de cuentas demo; producción siempre las apaga."""
+    env = os.environ if environ is None else environ
+    if production_mode(env):
+        return False
+    return (env.get("VA_DEMO_ACCOUNTS", "").strip().lower() in _TRUE_VALUES
+            or env.get("VA_DASHBOARD_DEMO", "").strip().lower() in _TRUE_VALUES)
 
 _PBKDF2_ITERATIONS = 120_000
 
@@ -80,6 +104,15 @@ def hash_password(password: str, salt: bytes | None = None) -> str:
         "sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS
     )
     return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+# Hash señuelo con el mismo coste PBKDF2: el login lo verifica cuando el
+# correo no existe, para que el tiempo de respuesta no revele si la cuenta
+# existe (enumeración por temporización). El resumen es ceros: ninguna
+# contraseña coincide con él en la práctica.
+DUMMY_PASSWORD_HASH = (
+    f"pbkdf2_sha256${_PBKDF2_ITERATIONS}$" + "00" * 16 + "$" + "00" * 32
+)
 
 
 def verify_password(password: str, stored: str) -> bool:
@@ -224,7 +257,11 @@ def _iso(dt: datetime) -> str:
 class DataStore:
     """Estado en memoria del panel. Seguro para hilos (lock global simple)."""
 
-    def __init__(self, seed: bool = True) -> None:
+    def __init__(self, seed: bool = True,
+                 demo_accounts: bool | None = None) -> None:
+        # None = según entorno (apagadas por defecto y en producción).
+        self.demo_accounts = (demo_accounts_enabled()
+                              if demo_accounts is None else demo_accounts)
         self.lock = threading.RLock()
         self.departments: list[dict] = []
         self.calls: list[dict] = []
@@ -254,6 +291,7 @@ class DataStore:
                           "kb": 0, "department": 0, "user": 0}
         if seed:
             self._seed()
+        self.ensure_admin_from_env()
 
     # -- utilidades --------------------------------------------------------
     def next_id(self, kind: str, prefix: str) -> str:
@@ -276,6 +314,58 @@ class DataStore:
         email = email.strip().lower()
         return next((u for u in self.users if u["email"] == email), None)
 
+    def ensure_demo_accounts(self, enabled: bool) -> None:
+        """Siembra o retira las cuentas demo según el opt-in vigente.
+
+        Retirarlas también invalida sus sesiones: apagar la demo en un
+        despliegue no debe dejar tokens demo vivos.
+        """
+        self.demo_accounts = enabled
+        demo_emails = {email for email, *_ in DEMO_USERS}
+        with self.lock:
+            if enabled:
+                for email, password, name, role, dept in DEMO_USERS:
+                    if self.find_user(email) is None:
+                        self.users.append({
+                            "id": self.next_id("user", "USR"),
+                            "email": email, "name": name, "role": role,
+                            "department": dept, "active": True,
+                            "password_hash": hash_password(password),
+                        })
+            else:
+                removed_ids = {u["id"] for u in self.users
+                               if u["email"] in demo_emails}
+                self.users = [u for u in self.users
+                              if u["email"] not in demo_emails]
+                self.sessions = {
+                    tok: sess for tok, sess in self.sessions.items()
+                    if sess["user_id"] not in removed_ids
+                }
+
+    def ensure_admin_from_env(self, environ: dict | None = None) -> bool:
+        """Primer super_admin real desde VA_ADMIN_EMAIL/VA_ADMIN_PASSWORD.
+
+        Sin esto, apagar la demo dejaría el panel sin ninguna cuenta.
+        No sobrescribe una cuenta existente ni acepta contraseñas cortas.
+        """
+        env = os.environ if environ is None else environ
+        email = env.get("VA_ADMIN_EMAIL", "").strip().lower()
+        password = env.get("VA_ADMIN_PASSWORD", "")
+        if not email or len(password) < 12 or self.find_user(email):
+            return False
+        with self.lock:
+            if self.find_user(email):
+                return False
+            self.users.append({
+                "id": self.next_id("user", "USR"),
+                "email": email,
+                "name": env.get("VA_ADMIN_NAME", "Administrador").strip()[:120]
+                        or "Administrador",
+                "role": "super_admin", "department": None, "active": True,
+                "password_hash": hash_password(password),
+            })
+        return True
+
     # -- siembra demo ------------------------------------------------------
     def _seed(self) -> None:
         rng = random.Random(42)
@@ -289,13 +379,14 @@ class DataStore:
                 "appointment_duration_min": 30,
             })
 
-        for email, password, name, role, dept in DEMO_USERS:
-            self.users.append({
-                "id": self.next_id("user", "USR"),
-                "email": email, "name": name, "role": role,
-                "department": dept, "active": True,
-                "password_hash": hash_password(password),
-            })
+        if self.demo_accounts:
+            for email, password, name, role, dept in DEMO_USERS:
+                self.users.append({
+                    "id": self.next_id("user", "USR"),
+                    "email": email, "name": name, "role": role,
+                    "department": dept, "active": True,
+                    "password_hash": hash_password(password),
+                })
 
         # Llamadas: ~4-6 por día laborable durante 14 días (sintéticas).
         outcomes = (["resolved"] * 11 + ["transferred"] * 3 + ["answered"] * 3
@@ -356,7 +447,10 @@ class DataStore:
             status = ("completed" if when < now else
                       rng.choices(["confirmed", "pending", "cancelled"],
                                   weights=[7, 2, 1])[0])
-            dept = rng.choice(["Citas", "Citas", "Soporte técnico", "Ventas"])
+            # Incluye Recepción: el operador demo tiene alcance a su
+            # departamento y debe ver citas propias (§8).
+            dept = rng.choice(["Citas", "Citas", "Recepción",
+                               "Soporte técnico", "Ventas"])
             self.appointments.append({
                 "id": self.next_id("appointment", "CIT"),
                 "client_name": rng.choice(_NAMES),
@@ -425,6 +519,8 @@ class DataStore:
                 "updated_at": _iso(now - timedelta(days=rng.randint(1, 20))),
                 "indexed_at": _iso(now - timedelta(days=rng.randint(0, 5)))
                               if status == "active" else None,
+                "created_by": None,
+                "approved_by": None,
                 "demo": True,
             })
         self.kb_version += 1

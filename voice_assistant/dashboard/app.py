@@ -24,12 +24,26 @@ Superficie:
 Los datos sembrados son sintéticos de demostración (ver ``store.py``).
 ``/api/ask``, ``/api/tts`` y ``/api/health`` no requieren sesión (son la
 superficie del asistente); el resto exige token y aplica RBAC por rol.
+
+Seguridad (variables de entorno):
+- Cuentas demo apagadas por defecto: ``VA_DEMO_ACCOUNTS=1`` las activa
+  (nunca en producción). Primer admin real: ``VA_ADMIN_EMAIL`` +
+  ``VA_ADMIN_PASSWORD``.
+- ``VA_ENV=prod`` (o ``VA_PROD=1``): cierra ``/docs``/``/openapi.json``,
+  apaga la demo y añade HSTS.
+- Host permitido (anti DNS-rebinding): por defecto localhost/127.0.0.1/::1
+  (+ ``VA_HOST`` si es un nombre/IP concreto); amplíe con
+  ``VA_ALLOWED_HOSTS=panel.empresa.local,192.168.1.10``.
+- Límite sin sesión por IP en ask/tts/login/health:
+  ``VA_UNAUTH_RATE_LIMIT_PER_MINUTE`` (def. 30). ``VA_TRUST_PROXY=1`` solo
+  tras un reverse-proxy propio que sobrescriba ``X-Forwarded-For``.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import secrets
 import tempfile
@@ -48,11 +62,19 @@ from pydantic import BaseModel, Field
 
 try:  # Importación como paquete (uso normal) o como módulo suelto.
     from .demo import NO_SOURCE_MESSAGE, demo_answer
-    from .store import DEMO_USERS, DataStore, can, hash_password, mask_phone, verify_password
+    from .store import (
+        DEMO_USERS, DUMMY_PASSWORD_HASH, DataStore, can,
+        demo_accounts_enabled, hash_password, mask_phone, production_mode,
+        verify_password,
+    )
     from .ui import INDEX_HTML
 except ImportError:  # pragma: no cover
     from demo import NO_SOURCE_MESSAGE, demo_answer  # type: ignore
-    from store import DEMO_USERS, DataStore, can, hash_password, mask_phone, verify_password  # type: ignore
+    from store import (  # type: ignore
+        DEMO_USERS, DUMMY_PASSWORD_HASH, DataStore, can,
+        demo_accounts_enabled, hash_password, mask_phone, production_mode,
+        verify_password,
+    )
     from ui import INDEX_HTML  # type: ignore
 
 _AUTO = object()  # centinela: autodetectar componente del equipo
@@ -77,95 +99,97 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+# Todos los campos de texto tienen tope de longitud: sin tope, un campo
+# «libre» es una vía de almacenamiento/DoS y de payloads en CSV/UI.
 class TicketCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
-    category: str = "General"
-    department: str = "Recepción"
-    priority: str = "normal"
-    assignee: str = "Sin asignar"
-    call_id: str | None = None
+    category: str = Field(default="General", max_length=80)
+    department: str = Field(default="Recepción", max_length=80)
+    priority: str = Field(default="normal", max_length=20)
+    assignee: str = Field(default="Sin asignar", max_length=120)
+    call_id: str | None = Field(default=None, max_length=40)
 
 
 class TicketPatch(BaseModel):
-    status: str | None = None
-    assignee: str | None = None
-    priority: str | None = None
-    department: str | None = None
+    status: str | None = Field(default=None, max_length=40)
+    assignee: str | None = Field(default=None, max_length=120)
+    priority: str | None = Field(default=None, max_length=20)
+    department: str | None = Field(default=None, max_length=80)
     note: str | None = Field(default=None, max_length=2000)
 
 
 class AppointmentCreate(BaseModel):
     client_name: str = Field(min_length=1, max_length=120)
-    phone: str = ""
-    service: str = "Consulta"
-    department: str = "Citas"
-    starts_at: str
+    phone: str = Field(default="", max_length=40)
+    service: str = Field(default="Consulta", max_length=120)
+    department: str = Field(default="Citas", max_length=80)
+    starts_at: str = Field(max_length=40)
     duration_min: int = Field(default=30, ge=5, le=480)
 
 
 class AppointmentPatch(BaseModel):
-    status: str | None = None
-    starts_at: str | None = None
-    service: str | None = None
-    department: str | None = None
+    status: str | None = Field(default=None, max_length=40)
+    starts_at: str | None = Field(default=None, max_length=40)
+    service: str | None = Field(default=None, max_length=120)
+    department: str | None = Field(default=None, max_length=80)
 
 
 class KbCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1, max_length=200_000)
-    category: str = "General"
-    department: str = "Recepción"
-    source_type: str = "upload"  # upload | website | manual
-    source_url: str | None = None
-    format: str = "txt"
-    status: str = "pending"  # requiere aprobación antes de activarse
+    category: str = Field(default="General", max_length=80)
+    department: str = Field(default="Recepción", max_length=80)
+    source_type: str = Field(default="upload", max_length=20)  # upload|website|manual
+    source_url: str | None = Field(default=None, max_length=2000)
+    format: str = Field(default="txt", max_length=20)
+    status: str = Field(default="pending", max_length=20)  # aprobación previa
 
 
 class KbPatch(BaseModel):
-    status: str | None = None
-    title: str | None = None
-    category: str | None = None
-    department: str | None = None
+    status: str | None = Field(default=None, max_length=20)
+    title: str | None = Field(default=None, max_length=200)
+    category: str | None = Field(default=None, max_length=80)
+    department: str | None = Field(default=None, max_length=80)
     content: str | None = Field(default=None, max_length=200_000)
 
 
 class DepartmentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    extension: str = ""
-    hours: str = ""
-    routing_rule: str = ""
+    extension: str = Field(default="", max_length=20)
+    hours: str = Field(default="", max_length=120)
+    routing_rule: str = Field(default="", max_length=500)
     appointment_duration_min: int = Field(default=30, ge=5, le=480)
 
 
 class DepartmentPatch(BaseModel):
-    name: str | None = None
-    extension: str | None = None
-    hours: str | None = None
-    routing_rule: str | None = None
+    name: str | None = Field(default=None, max_length=80)
+    extension: str | None = Field(default=None, max_length=20)
+    hours: str | None = Field(default=None, max_length=120)
+    routing_rule: str | None = Field(default=None, max_length=500)
     active: bool | None = None
     appointment_duration_min: int | None = Field(default=None, ge=5, le=480)
 
 
 class SettingsPatch(BaseModel):
-    business_hours: str | None = None
-    timezone: str | None = None
-    primary_language: str | None = None
-    voice: str | None = None
-    greeting_es: str | None = None
-    escalation_rule: str | None = None
+    business_hours: str | None = Field(default=None, max_length=200)
+    timezone: str | None = Field(default=None, max_length=60)
+    primary_language: str | None = Field(default=None, max_length=10)
+    voice: str | None = Field(default=None, max_length=120)
+    greeting_es: str | None = Field(default=None, max_length=500)
+    escalation_rule: str | None = Field(default=None, max_length=500)
     retention_days: int | None = Field(default=None, ge=1, le=3650)
     recordings_enabled: bool | None = None
     full_transcripts_enabled: bool | None = None
     notifications_enabled: bool | None = None
-    integrations: str | None = None
+    integrations: str | None = Field(default=None, max_length=500)
 
 
 class UserCreate(BaseModel):
     email: str = Field(min_length=3, max_length=200)
     password: str = Field(min_length=8, max_length=200)
     name: str = Field(min_length=1, max_length=120)
-    role: str
-    department: str | None = None
+    role: str = Field(max_length=40)
+    department: str | None = Field(default=None, max_length=80)
 
 
 # --------------------------------------------------------------------------
@@ -273,13 +297,34 @@ def _normalise_citations(raw: Any) -> list[dict]:
     return citations
 
 
+_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "|", "%", "\t", "\r")
+
+
+def _csv_safe_cell(value: Any) -> Any:
+    """Neutraliza inyección de fórmulas CSV (Excel/Sheets).
+
+    Una celda que empieza por ``= + - @ | %`` (o tabulador/CR, que Excel
+    salta antes de evaluar) se ejecuta como fórmula al abrir el archivo:
+    p. ej. un nombre de cliente ``=cmd|...``. Se antepone un apóstrofo,
+    que Excel muestra como texto. Los números no se tocan.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped[:1] in _CSV_FORMULA_LEADERS or value[:1] in ("\t", "\r"):
+        return "'" + value
+    return value
+
+
 def _csv_response(rows: list[dict], fieldnames: list[str], filename: str) -> Response:
     """CSV compatible con Excel en español: BOM UTF-8 y separador «;»."""
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=fieldnames, delimiter=";",
                             extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(
+        {key: _csv_safe_cell(value) for key, value in row.items()}
+        for row in rows)
     return Response(
         content="\ufeff" + buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
@@ -295,6 +340,199 @@ def _parse_dt(value: str) -> datetime:
 
 
 # --------------------------------------------------------------------------
+# Middleware de seguridad: Host (DNS-rebinding), límite sin sesión,
+# cabeceras de seguridad y tope de tamaño de cuerpo.
+# --------------------------------------------------------------------------
+_MAX_BODY_BYTES = 1024 * 1024  # la KB admite 200k caracteres; 1 MiB sobra
+_SECURITY_HEADERS = {
+    # La UI es en línea (sin CDN): unsafe-inline solo para su propio
+    # script/estilo; todo lo demás queda confinado al propio origen.
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "media-src 'self' blob:; connect-src 'self'; font-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; "
+        "frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+# Rutas sin sesión con coste (LLM/TTS) o sensibles (login): límite por IP.
+# El valor es el multiplicador sobre el límite base por minuto.
+_UNAUTH_RATE_LIMITED = {
+    ("POST", "/api/ask"): 1,
+    ("POST", "/api/tts"): 1,
+    ("POST", "/api/auth/login"): 1,
+    ("GET", "/api/health"): 4,
+}
+
+
+def _normalise_host(value: str) -> str:
+    host = value.strip().lower().rstrip(".")
+    if host.startswith("["):  # IPv6 con puerto: [::1]:8000
+        return host[1:].split("]", 1)[0]
+    return host.split(":", 1)[0]
+
+
+def _resolve_allowed_hosts(param: Any) -> set[str]:
+    if param is not None:
+        return {_normalise_host(h) for h in param if str(h).strip()}
+    allowed = {"localhost", "127.0.0.1", "::1"}
+    for entry in os.environ.get("VA_ALLOWED_HOSTS", "").split(","):
+        if entry.strip():
+            allowed.add(_normalise_host(entry) if entry.strip() != "*"
+                        else "*")
+    bind_host = os.environ.get("VA_HOST", "").strip()
+    if bind_host and bind_host not in ("0.0.0.0", "::", "*"):
+        allowed.add(_normalise_host(bind_host))
+    return allowed
+
+
+def _resolve_rate_limit(param: int | None) -> int:
+    if param is not None:
+        return max(0, param)
+    try:
+        return max(0, min(10_000, int(os.environ.get(
+            "VA_UNAUTH_RATE_LIMIT_PER_MINUTE", "30"))))
+    except ValueError:
+        return 30
+
+
+class _SecurityMiddleware:
+    """ASGI puro: se aplica también a respuestas de error (401/422/404)."""
+
+    def __init__(self, app: Any, *, allowed_hosts: set[str],
+                 production: bool, rate_limit_per_minute: int,
+                 trust_proxy: bool = False) -> None:
+        self.app = app
+        self.allowed_hosts = allowed_hosts
+        self.production = production
+        self.rate_limit = rate_limit_per_minute
+        self.trust_proxy = trust_proxy
+        self._hits: dict[tuple[str, str, str], list[float]] = {}
+
+    def _headers(self, path: str) -> list[tuple[bytes, bytes]]:
+        headers = dict(_SECURITY_HEADERS)
+        if self.production:
+            headers["Strict-Transport-Security"] = \
+                "max-age=31536000; includeSubDomains"
+        if path == "/" or path.startswith("/api/"):
+            # La portada puede llevar las cuentas demo inyectadas y la API
+            # lleva datos personales: nada de caché compartida.
+            headers["Cache-Control"] = "no-store"
+        return [(k.lower().encode(), v.encode())
+                for k, v in headers.items()]
+
+    async def _reject(self, send: Any, status: int, detail: str,
+                      path: str, extra: dict | None = None) -> None:
+        body = json.dumps({"detail": detail}).encode()
+        headers = [(b"content-type", b"application/json"),
+                   (b"content-length", str(len(body)).encode())]
+        headers += self._headers(path)
+        for key, value in (extra or {}).items():
+            headers.append((key.lower().encode(), str(value).encode()))
+        await send({"type": "http.response.start", "status": status,
+                    "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    def _client_ip(self, scope: dict, headers: dict) -> str:
+        if self.trust_proxy:
+            forwarded = headers.get("x-forwarded-for", "")
+            if forwarded:
+                return forwarded.split(",", 1)[0].strip()
+        client = scope.get("client")
+        return client[0] if client else "unknown"
+
+    def _rate_limited(self, key: tuple[str, str, str], limit: int) -> bool:
+        now = time.monotonic()
+        hits = [t for t in self._hits.get(key, []) if now - t < 60]
+        if len(hits) >= limit:
+            self._hits[key] = hits
+            return True
+        hits.append(now)
+        self._hits[key] = hits
+        if len(self._hits) > 4096:  # poda: no crecer sin límite por IPs
+            self._hits = {k: [t for t in v if now - t < 60]
+                          for k, v in self._hits.items()}
+            self._hits = {k: v for k, v in self._hits.items() if v}
+        return False
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "GET").upper()
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+
+        # 1) Host: un sitio externo que resuelva a 127.0.0.1 (DNS
+        #    rebinding) llega con su propio dominio en Host; se rechaza.
+        host = _normalise_host(headers.get("host", ""))
+        if "*" not in self.allowed_hosts and host not in self.allowed_hosts:
+            await self._reject(
+                send, 400,
+                "Host no permitido. Si accede por un nombre o IP de la red "
+                "local, añádalo a VA_ALLOWED_HOSTS.", path)
+            return
+
+        # 2) Límite por IP en la superficie sin sesión.
+        multiplier = _UNAUTH_RATE_LIMITED.get((method, path))
+        if multiplier and self.rate_limit > 0:
+            key = (self._client_ip(scope, headers), method, path)
+            if self._rate_limited(key, self.rate_limit * multiplier):
+                await self._reject(
+                    send, 429,
+                    "Demasiadas solicitudes; espere un minuto.", path,
+                    extra={"Retry-After": "60"})
+                return
+
+        # 3) Tope de cuerpo (también en chunked, sin Content-Length).
+        if method in ("POST", "PUT", "PATCH"):
+            body = b""
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                if message["type"] != "http.request":
+                    continue
+                body += message.get("body", b"")
+                if len(body) > _MAX_BODY_BYTES:
+                    await self._reject(
+                        send, 413, "Cuerpo de la solicitud demasiado grande.",
+                        path)
+                    return
+                if not message.get("more_body"):
+                    break
+            replayed = False
+
+            async def replay_receive() -> dict:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body,
+                            "more_body": False}
+                return {"type": "http.disconnect"}
+
+            receive = replay_receive
+
+        # 4) Cabeceras de seguridad en toda respuesta.
+        async def send_with_headers(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                existing = {k.lower() for k, _ in message.get("headers", [])}
+                message = dict(message)
+                message["headers"] = list(message.get("headers", [])) + [
+                    (k, v) for k, v in self._headers(path)
+                    if k not in existing]
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+# --------------------------------------------------------------------------
 # Factoría de la aplicación
 # --------------------------------------------------------------------------
 def create_app(
@@ -305,10 +543,33 @@ def create_app(
     stt: Any = _AUTO,
     demo: bool | None = None,
     ollama_url: str | None = None,
+    demo_accounts: bool | None = None,
+    production: bool | None = None,
+    allowed_hosts: Any = None,
+    rate_limit_per_minute: int | None = None,
 ) -> FastAPI:
     """Crea la app. ``rag``/``tts``/``stt``: _AUTO autodetecta; None = ausente;
-    cualquier objeto con la interfaz esperada se usa tal cual (tests/fakes)."""
-    store = store or DataStore()
+    cualquier objeto con la interfaz esperada se usa tal cual (tests/fakes).
+
+    Seguridad: ``demo_accounts``/``production``/``allowed_hosts``/
+    ``rate_limit_per_minute`` en None se resuelven del entorno (ver la
+    cabecera del módulo). Las cuentas demo están apagadas por defecto y
+    producción las apaga siempre, aunque se pidan explícitamente.
+    """
+    is_production = production_mode() if production is None else production
+    if is_production:
+        demo_accounts_on = False
+    elif demo_accounts is not None:
+        demo_accounts_on = demo_accounts
+    elif demo is True:
+        demo_accounts_on = True  # demo explícita en código (tests/demo local)
+    else:
+        demo_accounts_on = demo_accounts_enabled()
+    if store is None:
+        store = DataStore(demo_accounts=demo_accounts_on)
+    else:
+        store.ensure_demo_accounts(demo_accounts_on)
+    store.ensure_admin_from_env()
     force_demo = (
         demo if demo is not None
         else os.environ.get("VA_DASHBOARD_DEMO", "").lower() in ("1", "true", "yes")
@@ -400,8 +661,22 @@ def create_app(
             return "demo"
         return "real"
 
-    app = FastAPI(title="Asistente de voz — Panel de administración",
-                  version="0.1.0")
+    app = FastAPI(
+        title="Asistente de voz — Panel de administración",
+        version="0.1.0",
+        # En producción no se expone el esquema de la API.
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
+    app.add_middleware(
+        _SecurityMiddleware,
+        allowed_hosts=_resolve_allowed_hosts(allowed_hosts),
+        production=is_production,
+        rate_limit_per_minute=_resolve_rate_limit(rate_limit_per_minute),
+        trust_proxy=os.environ.get("VA_TRUST_PROXY", "").strip().lower()
+                    in ("1", "true", "yes", "on"),
+    )
 
     # -- autenticación y RBAC ---------------------------------------------
     def current_user(authorization: str | None = Header(default=None)) -> dict:
@@ -448,8 +723,13 @@ def create_app(
                         if sess["expires_at"] < now_utc]:
                 store.sessions.pop(tok, None)
             user = store.find_user(payload.email)
-            if user is None or not user["active"] or \
-                    not verify_password(payload.password, user["password_hash"]):
+            # Siempre se paga el coste PBKDF2, exista o no la cuenta
+            # (hash señuelo): si no, el tiempo de respuesta revela qué
+            # correos existen. Mismo mensaje genérico en ambos casos.
+            stored_hash = user["password_hash"] if user is not None \
+                else DUMMY_PASSWORD_HASH
+            password_ok = verify_password(payload.password, stored_hash)
+            if user is None or not user["active"] or not password_ok:
                 failures.append(now_mono)
                 store.audit(None, "login_fallido", "auth", payload.email[:80])
                 raise HTTPException(401, "Correo o contraseña incorrectos.")
@@ -460,9 +740,9 @@ def create_app(
             }
             store.audit(user, "login", "auth")
         return {"token": token, "user": public_user(user),
-                "demo_auth": True,
-                "note": "Autenticación local de demostración; en producción "
-                        "se usaría el proveedor de identidad de la empresa."}
+                "demo_auth": demo_accounts_on,
+                "note": "Autenticación local; en producción se usaría el "
+                        "proveedor de identidad de la empresa."}
 
     @app.get("/api/auth/me")
     def me(user: dict = Depends(current_user)):
@@ -480,7 +760,13 @@ def create_app(
     # -- interfaz y salud ---------------------------------------------------
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return HTMLResponse(INDEX_HTML)
+        # Las credenciales demo solo viajan en la página si están
+        # activadas explícitamente; si no, la lista va vacía.
+        accounts = ([[email, password, role]
+                     for email, password, _name, role, _dept in DEMO_USERS]
+                    if demo_accounts_on else [])
+        return HTMLResponse(INDEX_HTML.replace(
+            "__VA_DEMO_ACCOUNTS__", json.dumps(accounts)))
 
     @app.get("/api/health")
     def health():
@@ -489,6 +775,8 @@ def create_app(
             "status": "ok",
             "mode": current_mode(),
             "demo_data": True,
+            "demo_accounts_enabled": demo_accounts_on,
+            "production": is_production,
             "components": components,
             "privacy": {
                 "recordings_enabled": store.settings["recordings_enabled"],
@@ -662,7 +950,7 @@ def create_app(
 
     @app.get("/api/metrics")
     def metrics(days: int = Query(default=14, ge=1, le=365),
-                department: str | None = None,
+                department: str | None = Query(default=None, max_length=80),
                 user: dict = Depends(require("read"))):
         return metrics_payload(days, department)
 
@@ -697,18 +985,24 @@ def create_app(
         return result
 
     @app.get("/api/calls")
-    def calls(q: str = "", department: str | None = None,
-              outcome: str | None = None, language: str | None = None,
-              date_from: str | None = None, date_to: str | None = None,
+    def calls(q: str = Query(default="", max_length=200),
+              department: str | None = Query(default=None, max_length=80),
+              outcome: str | None = Query(default=None, max_length=40),
+              language: str | None = Query(default=None, max_length=10),
+              date_from: str | None = Query(default=None, max_length=20),
+              date_to: str | None = Query(default=None, max_length=20),
               user: dict = Depends(require("read"))):
         found = search_calls(q, department, outcome, language, date_from, date_to)
         return {"demo_data": True, "count": len(found),
                 "calls": [call_view(c, user) for c in found]}
 
     @app.get("/api/calls/export.csv")
-    def calls_export(q: str = "", department: str | None = None,
-                     outcome: str | None = None, language: str | None = None,
-                     date_from: str | None = None, date_to: str | None = None,
+    def calls_export(q: str = Query(default="", max_length=200),
+                     department: str | None = Query(default=None, max_length=80),
+                     outcome: str | None = Query(default=None, max_length=40),
+                     language: str | None = Query(default=None, max_length=10),
+                     date_from: str | None = Query(default=None, max_length=20),
+                     date_to: str | None = Query(default=None, max_length=20),
                      user: dict = Depends(require("export"))):
         found = search_calls(q, department, outcome, language, date_from, date_to)
         with store.lock:
@@ -738,8 +1032,10 @@ def create_app(
 
     # -- tickets (§11.3) --------------------------------------------------------
     @app.get("/api/tickets")
-    def tickets(status: str | None = None, department: str | None = None,
-                q: str = "", user: dict = Depends(require("read"))):
+    def tickets(status: str | None = Query(default=None, max_length=40),
+                department: str | None = Query(default=None, max_length=80),
+                q: str = Query(default="", max_length=200),
+                user: dict = Depends(require("read"))):
         needle = q.strip().lower()
         found = [t for t in store.tickets
                  if (not status or t["status"] == status)
@@ -801,6 +1097,33 @@ def create_app(
                 return dept["name"]
         raise HTTPException(422, f"Departamento no válido: «{name}».")
 
+    # Alcance por departamento (§8): dept_manager/operator/read_only solo
+    # ven y tocan citas de su departamento; sin departamento asignado, el
+    # alcance es vacío (fail-closed). Admin/super_admin ven todo.
+    _DEPT_SCOPED_ROLES = ("dept_manager", "operator", "read_only")
+
+    def appointment_scope(user: dict) -> str | None:
+        """Departamento al que está limitado el usuario, o None = todos.
+        Cadena vacía = limitado a ninguno (rol con alcance sin depto.)."""
+        if user["role"] not in _DEPT_SCOPED_ROLES:
+            return None
+        return (user.get("department") or "").strip()
+
+    def in_appointment_scope(user: dict, department: str) -> bool:
+        scope = appointment_scope(user)
+        return scope is None or (
+            bool(scope)
+            and department.strip().casefold() == scope.casefold())
+
+    def appointment_view(appointment: dict, user: dict) -> dict:
+        """Copia con el teléfono enmascarado salvo permiso expreso
+        (read_only y operator no ven el número completo, igual que en
+        el historial de llamadas)."""
+        view = dict(appointment)
+        if not can(user["role"], "caller_number_full"):
+            view["phone"] = mask_phone(appointment.get("phone", ""))
+        return view
+
     def check_appointment_conflict(department: str, starts_at: str,
                                    duration_min: int,
                                    exclude_id: str | None = None) -> None:
@@ -820,12 +1143,15 @@ def create_app(
                          f"{other['id']} en ese horario.")
 
     @app.get("/api/appointments")
-    def appointments(department: str | None = None, status: str | None = None,
+    def appointments(department: str | None = Query(default=None, max_length=80),
+                     status: str | None = Query(default=None, max_length=40),
                      user: dict = Depends(require("read"))):
         found = [a for a in store.appointments
-                 if (not department or a["department"] == department)
+                 if in_appointment_scope(user, a["department"])
+                 and (not department or a["department"] == department)
                  and (not status or a["status"] == status)]
-        return {"demo_data": True, "count": len(found), "appointments": found}
+        return {"demo_data": True, "count": len(found),
+                "appointments": [appointment_view(a, user) for a in found]}
 
     @app.post("/api/appointments", status_code=201)
     def create_appointment(payload: AppointmentCreate,
@@ -841,6 +1167,10 @@ def create_app(
                 422, "La cita no puede estar en el pasado.")
         with store.lock:
             department = canonical_department(payload.department)
+            if not in_appointment_scope(user, department):
+                raise HTTPException(
+                    403, "Solo puede crear citas de su departamento "
+                         f"({user.get('department') or 'sin asignar'}).")
             check_appointment_conflict(department, payload.starts_at,
                                        payload.duration_min)
             appointment = {
@@ -857,7 +1187,7 @@ def create_app(
             store.appointments.append(appointment)
             store.appointments.sort(key=lambda a: a["starts_at"])
             store.audit(user, "crear_cita", "appointment", appointment["id"])
-        return appointment
+        return appointment_view(appointment, user)
 
     @app.patch("/api/appointments/{appointment_id}")
     def patch_appointment(appointment_id: str, payload: AppointmentPatch,
@@ -879,8 +1209,14 @@ def create_app(
                                 if a["id"] == appointment_id), None)
             if appointment is None:
                 raise HTTPException(404, "Cita no encontrada.")
+            if not in_appointment_scope(user, appointment["department"]):
+                raise HTTPException(
+                    403, "Esa cita pertenece a otro departamento.")
             if payload.department is not None:
                 payload.department = canonical_department(payload.department)
+                if not in_appointment_scope(user, payload.department):
+                    raise HTTPException(
+                        403, "No puede mover la cita a otro departamento.")
             new_start = payload.starts_at or appointment["starts_at"]
             new_dept = payload.department or appointment["department"]
             if payload.status != "cancelled":
@@ -895,7 +1231,7 @@ def create_app(
                 appointment["confirmation_status"] = "sent"
                 appointment["reminder_status"] = "scheduled"
             store.audit(user, "actualizar_cita", "appointment", appointment_id)
-        return appointment
+        return appointment_view(appointment, user)
 
     # -- base de conocimiento (§11.5) ---------------------------------------------
     def kb_view(doc: dict, include_content: bool = False) -> dict:
@@ -904,8 +1240,14 @@ def create_app(
             view["content"] = doc["content"]
         return view
 
+    def kb_approver(user: dict) -> bool:
+        """Aprobar/activar KB es de admin/super_admin (§8): el responsable
+        de departamento propone documentos, no los activa."""
+        return user["role"] in ("super_admin", "admin")
+
     @app.get("/api/kb")
-    def kb_list(status: str | None = None, department: str | None = None,
+    def kb_list(status: str | None = Query(default=None, max_length=20),
+                department: str | None = Query(default=None, max_length=80),
                 user: dict = Depends(require("read"))):
         found = [d for d in store.kb_documents
                  if (not status or d["status"] == status)
@@ -917,17 +1259,23 @@ def create_app(
     def kb_create(payload: KbCreate, user: dict = Depends(require("kb_write"))):
         if payload.status not in KB_STATUSES:
             raise HTTPException(422, "Estado de documento no válido.")
+        # Sin bypass de aprobación: quien no aprueba crea siempre en
+        # «pending», aunque pida «active» (antes un dept_manager podía
+        # publicar directamente en la KB que responde a clientes).
+        status = payload.status if kb_approver(user) else "pending"
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with store.lock:
             doc = {
                 "id": store.next_id("kb", "KB"), "title": payload.title,
                 "category": payload.category, "department": payload.department,
-                "status": payload.status, "source_type": payload.source_type,
+                "status": status, "source_type": payload.source_type,
                 "source_url": payload.source_url, "format": payload.format,
                 "version": 1, "content": payload.content,
                 "chunks": max(1, len(payload.content) // 800 + 1),
                 "updated_at": now,
-                "indexed_at": now if payload.status == "active" else None,
+                "indexed_at": now if status == "active" else None,
+                "created_by": user["email"],
+                "approved_by": user["email"] if status == "active" else None,
                 "demo": True,
             }
             store.kb_documents.insert(0, doc)
@@ -945,6 +1293,24 @@ def create_app(
             doc = next((d for d in store.kb_documents if d["id"] == doc_id), None)
             if doc is None:
                 raise HTTPException(404, "Documento no encontrado.")
+            if not kb_approver(user):
+                # Proponer ≠ aprobar: ni activar (en dos pasos tampoco),
+                # ni editar un documento ya activo (sería publicar sin
+                # aprobación). Sí puede desactivarlo y proponer cambios
+                # sobre documentos pending/inactive.
+                if payload.status == "active":
+                    raise HTTPException(
+                        403, "La activación de documentos requiere "
+                             "aprobación de un administrador.")
+                edits_live_doc = doc["status"] == "active" and any(
+                    getattr(payload, field) is not None
+                    and getattr(payload, field) != doc[field]
+                    for field in ("title", "category", "department", "content"))
+                if edits_live_doc:
+                    raise HTTPException(
+                        403, "No puede editar un documento activo; "
+                             "desactívelo y proponga el cambio para "
+                             "aprobación.")
             changed = False
             for field in ("status", "title", "category", "department", "content"):
                 value = getattr(payload, field)
@@ -957,6 +1323,7 @@ def create_app(
                 doc["chunks"] = max(1, len(doc["content"]) // 800 + 1)
                 if doc["status"] == "active":
                     doc["indexed_at"] = now
+                    doc["approved_by"] = user["email"]
                 store.kb_version += 1  # el índice RAG se reconstruye al preguntar
                 store.audit(user, "actualizar_documento_kb", "kb", doc_id)
         return kb_view(doc, include_content=True)
@@ -983,6 +1350,13 @@ def create_app(
     @app.delete("/api/kb/{doc_id}")
     def kb_delete(doc_id: str, user: dict = Depends(require("kb_write"))):
         with store.lock:
+            doc = next((d for d in store.kb_documents if d["id"] == doc_id),
+                       None)
+            if doc is not None and doc["status"] == "active" \
+                    and not kb_approver(user):
+                raise HTTPException(
+                    403, "Eliminar un documento activo requiere un "
+                         "administrador.")
             before = len(store.kb_documents)
             store.kb_documents = [d for d in store.kb_documents
                                   if d["id"] != doc_id]
@@ -1040,7 +1414,7 @@ def create_app(
     # -- informes (§11.8) --------------------------------------------------------------
     @app.get("/api/reports")
     def reports(days: int = Query(default=30, ge=1, le=365),
-                department: str | None = None,
+                department: str | None = Query(default=None, max_length=80),
                 user: dict = Depends(require("read"))):
         payload = metrics_payload(days, department)
         calls = filtered_calls(days, department)
@@ -1058,7 +1432,7 @@ def create_app(
 
     @app.get("/api/reports/export.csv")
     def reports_export(days: int = Query(default=30, ge=1, le=365),
-                       department: str | None = None,
+                       department: str | None = Query(default=None, max_length=80),
                        user: dict = Depends(require("export"))):
         payload = metrics_payload(days, department)
         with store.lock:
@@ -1094,12 +1468,13 @@ def create_app(
 
     @app.get("/api/users")
     def users(user: dict = Depends(require("users_list"))):
-        return {"demo_auth": True,
+        return {"demo_auth": demo_accounts_on,
                 "users": [public_user(u) | {"active": u["active"]}
                           for u in store.users],
                 "demo_accounts": [
                     {"email": email, "role": role}
-                    for email, _password, _name, role, _dept in DEMO_USERS]}
+                    for email, _password, _name, role, _dept in DEMO_USERS]
+                if demo_accounts_on else []}
 
     @app.post("/api/users", status_code=201)
     def create_user(payload: UserCreate,

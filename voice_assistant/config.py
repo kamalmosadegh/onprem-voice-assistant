@@ -39,14 +39,27 @@ class Settings(BaseModel):
     llm_api_key: SecretStr | None = None  # local servers usually need none
     llm_timeout_s: float = Field(default=60.0, gt=0)
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    # Dead-endpoint circuit breaker: re-probe at most once per TTL instead
+    # of paying a failed connect on every turn (0 disables). See llm.py.
+    llm_probe_ttl_s: float = Field(default=15.0, ge=0)
 
-    # Speech-to-text
-    stt_model: str = "small"  # faster-whisper model size/name
+    # Speech-to-text. Default "base" is the latency/accuracy compromise
+    # measured in stt.py (small = verbatim but ~3x slower on CPU; tiny
+    # mangles Spanish words). Language pinned to Spanish: auto-detection
+    # ("auto") costs a measured extra ~0.8-2.6 s per utterance on CPU.
+    stt_model: str = "base"  # faster-whisper model size/name
     stt_device: str = "cpu"  # "cpu" or "cuda"
-    stt_language: str = "es"
+    stt_language: str = "es"  # pinned; "auto" = per-utterance detection
+    stt_cpu_threads: int = Field(default=0, ge=0)  # 0 = engine default
 
-    # Text-to-speech
-    tts_voice: str = "es_ES-sharvard-medium"  # Piper voice name
+    # Text-to-speech. Provider: "auto" (Kokoro Apache-2.0 first, then
+    # Piper/espeak fallbacks), "kokoro", "piper" or "espeak" — see
+    # voice_assistant/tts.py for the licence inventory. Piper is
+    # GPL-3.0-or-later with per-voice dataset licences and is an optional
+    # fallback only, not cleared for commercial bundling.
+    tts_provider: str = "auto"
+    kokoro_voice: str = "ef_dora"  # Spanish female, Apache-2.0
+    tts_voice: str = "es_ES-sharvard-medium"  # Piper fallback voice name
     tts_model_path: Path | None = None  # set when the voice file is local
 
     # RAG / embeddings

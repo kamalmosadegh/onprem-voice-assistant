@@ -16,18 +16,34 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Iterator, Optional, Sequence
 
 try:  # Preferred transport when available.
     import httpx  # type: ignore
 except Exception:  # pragma: no cover - exercised on zero-install machines
     httpx = None  # type: ignore
 
-DEFAULT_BASE_URL = "http://localhost:11434/v1"
+# 127.0.0.1, NOT localhost: measured 2026-12-15 on the 1.5-CPU VM, a dead
+# Ollama probe via "localhost" cost ~138-200 ms per turn (name resolution /
+# ::1 fallback in the connect path) vs ~0.2 ms via 127.0.0.1. On a
+# 1-1.5 s end-of-speech budget that difference alone is ~10% of the turn.
+DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
+# Circuit breaker: after a failed connect, do not re-probe the dead endpoint
+# on every turn. Within the TTL callers fail fast into the extractive
+# fallback; after it, exactly one half-open probe is allowed through.
+# Trade-off: an Ollama started mid-call is picked up at most TTL seconds
+# late (extractive answers cover the gap). VA_LLM_PROBE_TTL_S=0 disables.
+DEFAULT_PROBE_TTL_S = 15.0
+# A healthy result is cached only briefly: it exists to collapse the
+# health_check()+chat() pair of one turn into one request, not to hide a
+# server that died between turns (chat() itself still verifies).
+HEALTHY_CACHE_TTL_S = 5.0
 DEFAULT_MODEL = "llama3.1:8b"
 NO_SOURCE_MESSAGE = (
     "No relevant source found in the provided documents, "
@@ -108,6 +124,79 @@ class LLMConfig:
             os.environ.get("LLM_TIMEOUT") or os.environ.get("VA_LLM_TIMEOUT_S") or "30"
         )
     )
+    # Seconds a failed probe suppresses further network attempts (0 = off).
+    probe_ttl_s: float = field(
+        default_factory=lambda: float(
+            os.environ.get("LLM_PROBE_TTL_S")
+            or os.environ.get("VA_LLM_PROBE_TTL_S")
+            or DEFAULT_PROBE_TTL_S
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Probe cache / circuit breaker (module-level on purpose)
+#
+# Callers construct a fresh LLMClient per turn (dashboard /api/ask,
+# answer_with_fallback), so an instance cache would never hit. Keyed by
+# base_url only: reachability is a property of the server, not the model.
+# ---------------------------------------------------------------------------
+
+_probe_lock = threading.Lock()
+_probe_state: dict[str, tuple[bool, float]] = {}  # base_url -> (healthy, monotonic ts)
+_probe_inflight: set[str] = set()  # base_urls with a half-open probe running
+
+
+def reset_probe_cache() -> None:
+    """Forget all cached reachability (tests, config reload, manual retry)."""
+    with _probe_lock:
+        _probe_state.clear()
+        _probe_inflight.clear()
+
+
+def _probe_gate(base_url: str, probe_ttl_s: float) -> float | None:
+    """None = attempt the request; float = seconds until retry is allowed.
+
+    Also claims the single half-open slot when a stale failure expires, so
+    concurrent turns do not stampede a just-restarted server.
+    """
+    if probe_ttl_s <= 0:
+        return None
+    now = time.monotonic()
+    with _probe_lock:
+        state = _probe_state.get(base_url)
+        if state is None:
+            return None
+        healthy, checked_at = state
+        age = now - checked_at
+        if healthy:
+            return None  # chat() verifies for real; health_check() caches
+        if age < probe_ttl_s:
+            return probe_ttl_s - age
+        if base_url in _probe_inflight:
+            return 0.0  # another turn is already probing; fail fast
+        _probe_inflight.add(base_url)
+        return None
+
+
+def _probe_record(base_url: str, healthy: bool) -> None:
+    with _probe_lock:
+        _probe_state[base_url] = (healthy, time.monotonic())
+        _probe_inflight.discard(base_url)
+
+
+def _cached_health(base_url: str, probe_ttl_s: float) -> bool | None:
+    """Cached health_check() verdict, or None if a real probe is due."""
+    if probe_ttl_s <= 0:
+        return None
+    with _probe_lock:
+        state = _probe_state.get(base_url)
+    if state is None:
+        return None
+    healthy, checked_at = state
+    age = time.monotonic() - checked_at
+    ttl = HEALTHY_CACHE_TTL_S if healthy else probe_ttl_s
+    return healthy if age < ttl else None
 
 
 def _chunk_field(chunk: Any, name: str, default: Any = None) -> Any:
@@ -130,6 +219,21 @@ def citations_from_chunks(chunks: Sequence[Any]) -> list[dict[str, Any]]:
             }
         )
     return citations
+
+
+def _parse_sse_delta(line: str) -> str:
+    """One OpenAI-style SSE line -> content delta ('' for keepalive/[DONE])."""
+    line = (line or "").strip()
+    if not line.startswith("data:"):
+        return ""
+    data = line[5:].strip()
+    if not data or data == "[DONE]":
+        return ""
+    try:
+        obj = json.loads(data)
+        return str(obj["choices"][0]["delta"].get("content") or "")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return ""  # malformed keepalive/chunk: skip, never crash the turn
 
 
 class LLMResponseText(str):
@@ -160,39 +264,89 @@ class LLMClient:
             if value is not None and hasattr(self.config, key):
                 setattr(self.config, key, value)
         self.config.base_url = self.config.base_url.rstrip("/")
+        self._http: Any = None  # lazily-created keep-alive httpx.Client
+        self._http_lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._http_lock:
+            if self._http is not None:
+                self._http.close()
+                self._http = None
+
+    def _client(self):
+        """One keep-alive client per LLMClient (no TCP/TLS setup per turn).
+
+        Connect timeout is short and separate from the read timeout: a dead
+        local endpoint must fail in well under a second, while a live model
+        may legitimately take tens of seconds to generate.
+        """
+        with self._http_lock:
+            if self._http is None:
+                self._http = httpx.Client(timeout=httpx.Timeout(
+                    connect=min(0.5, self.config.timeout),
+                    read=self.config.timeout, write=5.0, pool=0.5))
+            return self._http
+
+    def _unavailable(self, detail: str) -> LLMUnavailableError:
+        return LLMUnavailableError(
+            f"Local LLM unreachable at {self.config.base_url} "
+            f"(model={self.config.model}): {detail}")
+
+    def _gate_or_raise(self) -> None:
+        retry_in = _probe_gate(self.config.base_url, self.config.probe_ttl_s)
+        if retry_in is not None:
+            raise self._unavailable(
+                f"cached unreachable probe; next retry in {retry_in:.1f}s "
+                "(extractive fallback applies meanwhile)")
 
     # -- transport -------------------------------------------------------
     def _request(self, method: str, path: str, payload: Optional[dict] = None) -> dict:
+        self._gate_or_raise()
         url = f"{self.config.base_url}{path}"
         if httpx is not None:
             try:
-                with httpx.Client(timeout=self.config.timeout) as client:
-                    resp = client.request(method, url, json=payload)
-                    resp.raise_for_status()
-                    return resp.json()
-            except Exception as exc:  # connect error, timeout, HTTP error
-                raise LLMUnavailableError(
-                    f"Local LLM unreachable at {self.config.base_url} "
-                    f"(model={self.config.model}): {exc}"
-                ) from exc
+                resp = self._client().request(method, url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            except httpx.HTTPStatusError as exc:
+                # Server answered (e.g. model not pulled): reachable, so do
+                # not trip the breaker, but the request still failed.
+                _probe_record(self.config.base_url, True)
+                raise self._unavailable(str(exc)) from exc
+            except Exception as exc:  # connect error, timeout, bad JSON
+                _probe_record(self.config.base_url, False)
+                raise self._unavailable(str(exc)) from exc
+            _probe_record(self.config.base_url, True)
+            return data
         # Stdlib fallback transport (zero installs).
-        data = json.dumps(payload).encode() if payload is not None else None
+        data_bytes = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(
-            url, data=data, method=method,
+            url, data=data_bytes, method=method,
             headers={"Content-Type": "application/json"},
         )
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:  # server answered
+            _probe_record(self.config.base_url, True)
+            raise self._unavailable(str(exc)) from exc
         except Exception as exc:
-            raise LLMUnavailableError(
-                f"Local LLM unreachable at {self.config.base_url} "
-                f"(model={self.config.model}): {exc}"
-            ) from exc
+            _probe_record(self.config.base_url, False)
+            raise self._unavailable(str(exc)) from exc
+        _probe_record(self.config.base_url, True)
+        return data
 
     # -- public API ------------------------------------------------------
     def health_check(self) -> bool:
-        """True if the endpoint answers GET /models; False otherwise (no raise)."""
+        """True if the endpoint answers GET /models; False otherwise (no raise).
+
+        Cached: a dead endpoint is re-probed at most once per
+        ``probe_ttl_s``, a healthy one at most once per
+        ``HEALTHY_CACHE_TTL_S`` -- never once per turn.
+        """
+        cached = _cached_health(self.config.base_url, self.config.probe_ttl_s)
+        if cached is not None:
+            return cached
         try:
             self._request("GET", "/models")
             return True
@@ -230,6 +384,62 @@ class LLMClient:
 
     # Protocol-shaped alias (voice_assistant.interfaces.LLMClient).
     chat_response = chat
+
+    def chat_stream(self, messages: Sequence[Any]) -> Iterator[str]:
+        """Yield reply text deltas as the model generates them (SSE).
+
+        Latency contract for the voice pipeline: the first complete
+        sentence can go to TTS while the model is still generating the
+        rest, instead of waiting for the full answer. Raises
+        LLMUnavailableError if the endpoint is unreachable / errors before
+        or during streaming; deltas already yielded stay yielded, so the
+        caller decides whether a partial answer is speakable.
+        """
+        self._gate_or_raise()
+        normalized = [
+            m if isinstance(m, dict) else {"role": m.role, "content": m.content}
+            for m in messages
+        ]
+        payload = {"model": self.config.model, "messages": normalized,
+                   "stream": True}
+        url = f"{self.config.base_url}/chat/completions"
+        if httpx is not None:
+            try:
+                with self._client().stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    _probe_record(self.config.base_url, True)
+                    for line in resp.iter_lines():
+                        delta = _parse_sse_delta(line)
+                        if delta:
+                            yield delta
+            except GeneratorExit:
+                raise  # caller stopped listening (barge-in); not an outage
+            except httpx.HTTPStatusError as exc:
+                _probe_record(self.config.base_url, True)
+                raise self._unavailable(str(exc)) from exc
+            except Exception as exc:
+                _probe_record(self.config.base_url, False)
+                raise self._unavailable(str(exc)) from exc
+            return
+        # Stdlib fallback: same SSE wire format over urllib.
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(), method="POST",
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                _probe_record(self.config.base_url, True)
+                for raw in resp:
+                    delta = _parse_sse_delta(raw.decode("utf-8", "replace"))
+                    if delta:
+                        yield delta
+        except GeneratorExit:
+            raise
+        except urllib.error.HTTPError as exc:
+            _probe_record(self.config.base_url, True)
+            raise self._unavailable(str(exc)) from exc
+        except Exception as exc:
+            _probe_record(self.config.base_url, False)
+            raise self._unavailable(str(exc)) from exc
 
     def answer(self, question: str, chunks: Sequence[Any], lang: str = "en") -> Answer:
         """Grounded LLM answer over retrieved chunks, with citations.

@@ -8,5 +8,9 @@ data/index.json
 data/audio/
 data/documents/
 data/index/
+# Model weights downloaded by ./setup.sh (~689 MB; never commit binaries).
+# Covers the .onnx.json / tokenizer / config sidecars too, not just weights.
+data/models/
 *.onnx
 *.bin
+*.part

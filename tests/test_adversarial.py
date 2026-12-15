@@ -30,7 +30,8 @@ from voice_assistant.rag import (
 
 
 def _client() -> TestClient:
-    return TestClient(create_app(demo=True, rag=None, tts=None, stt=None))
+    return TestClient(create_app(demo=True, rag=None, tts=None, stt=None),
+                      base_url="http://127.0.0.1")
 
 
 def _login(client: TestClient, email: str, password: str) -> str:

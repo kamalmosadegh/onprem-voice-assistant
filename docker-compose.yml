@@ -1,0 +1,141 @@
+# On-premise voice assistant — Docker Compose (checklist §1, §6, M1, M6).
+#
+# Services: app (this repo) + ollama (local LLM) + db (PostgreSQL +
+# pgvector). Everything runs on the customer's machine; no cloud AI.
+#
+# Network design (checklist §8, restricted outbound):
+#   backend  — internal only: app <-> ollama <-> db. No internet egress.
+#   frontend — app only, so the dashboard port can be published to the
+#              host. Published to 127.0.0.1 by default: reach it via the
+#              LAN reverse proxy / VPN, never directly from the internet.
+#
+# Secrets: set real values in a local .env next to this file (git-ignored,
+# never committed). The :-defaults below are local-demo placeholders only
+# and MUST be changed before any real deployment.
+#
+# GPU: uncomment the deploy block under `ollama` on a host with an NVIDIA
+# GPU + nvidia-container-toolkit. CPU-only works for the demo/small models.
+#
+# First run (needs internet once, to pull images/models; core operation
+# is offline afterwards):
+#   docker compose up -d db ollama
+#   docker compose exec ollama ollama pull qwen2.5:7b
+#   docker compose up -d app
+
+services:
+  app:
+    build:
+      context: .
+      # Heavy engines (faster-whisper, Piper, embeddings, FAISS):
+      # args: { EXTRAS: "all" }
+    image: voice-assistant:local
+    restart: unless-stopped
+    environment:
+      VA_HOST: "0.0.0.0"          # inside container; host publish is loopback
+      VA_PORT: "8000"
+      VA_LOG_LEVEL: "${VA_LOG_LEVEL:-INFO}"
+      VA_DATA_DIR: "/app/data"
+      VA_AUDIO_DIR: "/app/data/audio"
+      # Local LLM via the ollama service (OpenAI-compatible endpoint).
+      # qwen2.5:7b = Apache-2.0, strong Spanish. Code default is
+      # llama3.1:8b (Llama Community License) — see README licence table.
+      VA_LLM_BASE_URL: "http://ollama:11434/v1"
+      VA_LLM_MODEL: "${VA_LLM_MODEL:-qwen2.5:7b}"
+      # Spanish (Spain) is the primary language (checklist §1.5).
+      VA_STT_MODEL: "${VA_STT_MODEL:-small}"
+      VA_STT_DEVICE: "${VA_STT_DEVICE:-cpu}"
+      VA_STT_LANGUAGE: "${VA_STT_LANGUAGE:-es}"
+      # Candidate es_ES female voice; licence lineage must be verified
+      # before commercial use (see README). Kokoro ef_dora is the
+      # Apache-2.0 alternative once a Kokoro engine is wired in.
+      VA_TTS_VOICE: "${VA_TTS_VOICE:-es_ES-sharvard-medium}"
+      VA_EMBEDDING_MODEL: "${VA_EMBEDDING_MODEL:-BAAI/bge-m3}"
+      VA_RAG_DOCUMENTS_DIR: "/app/data/documents"
+      VA_RAG_INDEX_DIR: "/app/data/index"
+      VA_RAG_TOP_K: "${VA_RAG_TOP_K:-4}"
+      # SIP: leave empty = telephony disabled (demo/fake mode).
+      VA_SIP_DOMAIN: "${VA_SIP_DOMAIN:-}"
+      VA_SIP_USERNAME: "${VA_SIP_USERNAME:-}"
+      VA_SIP_PASSWORD: "${VA_SIP_PASSWORD:-}"
+      VA_SIP_PORT: "${VA_SIP_PORT:-5060}"
+      # App DB (PostgreSQL + pgvector). Password via local .env only.
+      VA_DATABASE_URL: "postgresql://va:${POSTGRES_PASSWORD:-change-me-local-only}@db:5432/voice_assistant"
+    ports:
+      - "127.0.0.1:${VA_HOST_PORT:-8000}:8000"
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      ollama:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    networks:
+      - frontend
+      - backend
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      # Keep the model resident: first-token latency matters more than RAM.
+      OLLAMA_KEEP_ALIVE: "-1"
+      # Parallel sequences for concurrent calls (tune per hardware config,
+      # docs/hardware.md). Higher = more KV-cache VRAM/RAM.
+      OLLAMA_NUM_PARALLEL: "${OLLAMA_NUM_PARALLEL:-2}"
+    volumes:
+      - ollama-models:/root/.ollama
+    # No published ports: reachable only from `app` on the backend network.
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # GPU hosts: uncomment (requires nvidia-container-toolkit).
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: voice_assistant
+      POSTGRES_USER: va
+      # Placeholder default for local demo ONLY — set a real password in
+      # the local .env before any deployment (docs/security-privacy.md).
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change-me-local-only}"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    # No published ports: reachable only from `app` on the backend network.
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U va -d voice_assistant"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+networks:
+  frontend:
+  backend:
+    internal: true   # no internet egress for ollama/db (checklist §8)
+
+volumes:
+  app-data:        # documents, index, transient audio (retention policy applies)
+  ollama-models:   # local LLM weights
+  db-data:         # PostgreSQL data (app data + pgvector embeddings)

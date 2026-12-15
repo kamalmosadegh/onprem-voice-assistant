@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-assistant"
+version = "0.1.0"
+description = "On-premise voice AI assistant: local LLM, RAG, SIP telephony, dashboard. Free/open-source only."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+# Core install stays tiny and free. Heavy engines are optional extras so
+# the scaffold, tests, and dashboard API run without model downloads.
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+stt = ["faster-whisper>=1.0", "av>=12,<16"]
+tts = ["piper-tts>=1.2"]
+embeddings = ["sentence-transformers>=2.7"]
+rag = ["sentence-transformers>=2.7", "faiss-cpu>=1.8", "pypdf>=4.0"]
+vad = ["pysilero-vad>=3.0"]
+all = [
+    "faster-whisper>=1.0", "av>=12,<16",
+    "piper-tts>=1.2",
+    "sentence-transformers>=2.7",
+    "faiss-cpu>=1.8",
+    "pypdf>=4.0",
+    "pysilero-vad>=3.0",
+]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[project.scripts]
+voice-assistant = "voice_assistant.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["voice_assistant*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

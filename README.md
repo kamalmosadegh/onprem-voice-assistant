@@ -1,15 +1,21 @@
-# Self-Hosted AI Phone Agent — On-Prem Voice Assistant
+# onprem-voice-assistant — Self-Hosted AI Phone Agent, On-Prem AI Voice Assistant
 
-A self-hosted AI phone agent and on-prem voice assistant: a Spanish
-voice agent that runs entirely on the customer's own machine, with
-local STT, a local LLM, retrieval over the customer's documents (RAG)
-with citations, local TTS, SIP telephony, and a web dashboard. No cloud
-AI APIs, no per-minute fees, no caller data leaving the building.
-Free/open-source components only (licence inventory below).
+**onprem-voice-assistant** is a self-hosted AI phone agent and an
+on-prem AI voice assistant: a Spanish voice agent that runs entirely on
+the customer's own machine, with local STT, local LLM RAG over the
+customer's documents (retrieval with citations), local TTS, SIP
+telephony, and a web dashboard. No cloud AI APIs, no per-minute cost,
+no caller data leaving the building. Free/open-source components only
+(licence inventory below).
 
-Measured so far: 75 vs Bland 67 on our requirement-fit benchmark, and
-245 tests green. If retrieval finds no relevant source, the agent says
-so instead of inventing an answer.
+Measured so far: 75 vs Bland 67 on my own requirement-fit rubric
+(self-scored against one employer spec, not an independent benchmark),
+and 245 tests green. If retrieval finds no relevant source, the agent
+says so instead of inventing an answer.
+
+- Demo video: [launch-post/demo-video.mp4](launch-post/demo-video.mp4)
+- Launch article: [launch-post/devto-article.md](launch-post/devto-article.md)
+- Contact: [silentfailureaudit@proton.me](mailto:silentfailureaudit@proton.me)
 
 **Primary language: Spanish (Spain)** — natural female Spanish voice,
 Spanish call summaries, Spanish dashboard UI. English and French are
@@ -89,7 +95,7 @@ secrets only from `Settings`. Rationale: `docs/architecture.md`.
 Requires Python 3.11+. Everything below is free.
 
 ```bash
-cd voice-assistant
+cd onprem-voice-assistant
 ./start.sh            # one command: venv + light install + dashboard :8000
 # manual equivalent:
 python3 -m venv .venv && source .venv/bin/activate
@@ -192,9 +198,44 @@ OpenAI/ElevenLabs/Vapi/Retell dependency.
 - `docs/security-privacy.md` — §8 design, retention, RBAC, audit log
 - `docs/proposal.md` — M1–M6 structure, 29-question skeleton, assumptions (§11–16)
 
+## FAQ
+
+**Does caller data stay local?**
+Yes, by design. Speech recognition, the LLM, retrieval over your
+documents, and speech synthesis all run on your own machine; there are
+no cloud AI APIs in the loop, so caller audio, transcripts, and
+documents do not leave the building. The default design stores no
+permanent recordings or transcripts. One honest caveat: first-time
+setup downloads models/images once, and remote maintenance (if you
+enable it) is designed as WireGuard-VPN-only — see
+`docs/security-privacy.md`.
+
+**How fast does it answer? What is the latency?**
+Honest answer: about 1.9 s to first audio, measured on a weak dev VM
+(1.5 CPU) after the 2026-12-15 latency cuts. That is not a promise for
+your hardware — latency on client hardware is unproven, there is no
+median/p95 or concurrent-call result yet, and a bigger Whisper model
+trades speed for Spanish accuracy. Measure it on the target machine
+before quoting a number (`docs/benchmarking.md`, "Honest gaps" below).
+
+**Does it connect to our phone system over SIP?**
+Not yet. The SIP adapter is a stub: it refuses explicitly instead of
+pretending, and no real call has gone through this code. Connecting it
+needs your SIP provider / PBX details (trunk, codecs, DTMF, transfer
+rules) and a live integration pass against them. The working
+transports today are fake/file/console adapters for demo and tests
+(`docs/telephony.md`).
+
+**What does it cost to run?**
+Zero per-minute cost: no cloud AI minutes, no per-call API fees.
+You pay for your own hardware, electricity, and — once SIP is wired —
+your SIP trunk/DID fees. Components are free/open-source, with the
+licence caveats listed in the inventory below (notably the Piper TTS
+GPL fallback; the licence-clean Kokoro path is wired in).
+
 ## Honest gaps
 
-Current state as of 2026-12-15. Test suite: 159 passing
+Current state as of 2026-12-15. Test suite: 245 passing
 (`.venv/bin/python -m pytest tests/ -q`), including adversarial and
 boundary regression tests — but green tests here prove module
 behaviour on synthetic data, not a deployable phone system. The gaps

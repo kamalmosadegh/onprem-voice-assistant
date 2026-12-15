@@ -10,7 +10,7 @@ ai, voice, rag, opensource
 benchmark-chart.png (1200×627, English only, verified visually 2026-12-15)
 
 ## Canonical / GitHub link
-[REPO LINK — fill once the GitHub repo is live; never publish the placeholder]
+https://github.com/kamalmosadegh/onprem-voice-assistant
 
 ## Article body (exact)
 
@@ -42,11 +42,11 @@ The method, so nobody has to trust the chart: every platform scored on the same 
 
 ## Tested like it matters
 
-139 tests green, including prompt injection hidden in documents, booking conflicts, and auth bypass attempts. A voice assistant that answers from your documents is only useful if it refuses when the documents do not contain the answer. That refusal is tested, not promised.
+245 tests green, including prompt injection hidden in documents, booking conflicts, and auth bypass attempts. A voice assistant that answers from your documents is only useful if it refuses when the documents do not contain the answer. That refusal is tested, not promised.
 
 ## Try it
 
-The demo is free: [REPO LINK — fill once the GitHub repo is live]
+The demo is free: https://github.com/kamalmosadegh/onprem-voice-assistant
 
 If you run a Spanish-speaking operation and your data cannot leave your building, this is the shape of the answer.
 
@@ -57,7 +57,7 @@ What is your per-minute cost today, in one number?
 2. No duplicate lead/image/motion: PASS vs prior posts; note the same chart/lead runs on LinkedIn tonight by Kamal's order — cross-platform reuse, disclosed here
 3. SEO: PASS (buyer terms in title: on-prem AI voice assistant, Spanish voice agent, local LLM, RAG; tags ai/voice/rag/opensource)
 4. Virality honest score: 7.5/10 — below the 8/10 gate. Saveable chart and quotable refusal line help; self-scored benchmark naming five funded competitors invites skepticism, audience is narrow, and it is the second launch surface tonight after the LinkedIn post. Kamal ordered posting knowingly; exact-text approval still pending.
-5. Numbers verified: 75/67/56/56/56/54 self-scored rubric (labelled in article and chart), 139 tests green
+5. Numbers verified: 75/67/56/56/56/54 self-scored rubric (labelled in article and chart), 245 tests green
 6. Humanizer pass: done (plain verbs, no triads, no staged run-up, facts unchanged)
 7. Exact text approved by Kamal: PENDING — do not publish before his approval and the real repo link
 

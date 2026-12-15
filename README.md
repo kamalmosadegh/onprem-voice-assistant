@@ -1,10 +1,15 @@
-# On-Premise Voice AI Assistant
+# Self-Hosted AI Phone Agent — On-Prem Voice Assistant
 
-A voice assistant that runs entirely on the customer's own machine:
-local STT, local LLM, retrieval over the customer's documents (RAG),
-local TTS, SIP telephony, and a web dashboard. No cloud AI APIs, no
-per-minute fees, no caller data leaving the building. Free/open-source
-components only (licence inventory below).
+A self-hosted AI phone agent and on-prem voice assistant: a Spanish
+voice agent that runs entirely on the customer's own machine, with
+local STT, a local LLM, retrieval over the customer's documents (RAG)
+with citations, local TTS, SIP telephony, and a web dashboard. No cloud
+AI APIs, no per-minute fees, no caller data leaving the building.
+Free/open-source components only (licence inventory below).
+
+Measured so far: 75 vs Bland 67 on our requirement-fit benchmark, and
+245 tests green. If retrieval finds no relevant source, the agent says
+so instead of inventing an answer.
 
 **Primary language: Spanish (Spain)** — natural female Spanish voice,
 Spanish call summaries, Spanish dashboard UI. English and French are

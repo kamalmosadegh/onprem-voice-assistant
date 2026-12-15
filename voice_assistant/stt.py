@@ -58,6 +58,18 @@ except Exception:  # standalone fallback, same shape
 SUPPORTED_LANGUAGES = ("es", "en", "fr")  # spec §4.1
 DEFAULT_LANGUAGE = "es"
 
+# Measured 2026-12-15 on the 4-core VM (small/int8): with the library
+# defaults (vad_filter=False, temperature fallback ladder) 3 s of pure
+# white noise took 63-75 s and hallucinated garbage text, and 3 s of
+# silence took ~5.5 s. vad.py endpointing gates live calls, but any
+# noise burst that passes it must not hang the turn for a minute.
+# vad_filter=True (Silero inside faster-whisper) + temperature=0 (no
+# fallback retries) + condition_on_previous_text=False: noise 2.8-3.2 s
+# empty, silence 2.4-2.7 s empty, real es/en/fr speech transcripts and
+# latency unchanged. Endpointing/barge-in remain vad.py's job (§2.4).
+_DECODE_KWARGS = dict(vad_filter=True, temperature=0.0,
+                      condition_on_previous_text=False)
+
 
 class STTUnavailableError(RuntimeError):
     """Raised when no real local STT engine/model is available."""
@@ -130,8 +142,7 @@ class FasterWhisperSTT:
         model = self._load()
         start = time.perf_counter()
         segments, _info = model.transcribe(
-            str(path), language=language, beam_size=1,
-            vad_filter=False)  # VAD/endpointing is vad.py's job (spec §2.4)
+            str(path), language=language, beam_size=1, **_DECODE_KWARGS)
         for seg in segments:
             yield (TranscriptSegment(text=seg.text.strip(),
                                      start_s=float(seg.start),
@@ -148,7 +159,7 @@ class FasterWhisperSTT:
         model = self._load()
         start = time.perf_counter()
         segments_iter, info = model.transcribe(
-            str(path), language=language, beam_size=1, vad_filter=False)
+            str(path), language=language, beam_size=1, **_DECODE_KWARGS)
         segments: list[TranscriptSegment] = []
         first_ms: float | None = None
         for seg in segments_iter:

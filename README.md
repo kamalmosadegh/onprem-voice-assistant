@@ -29,6 +29,42 @@ switching; summaries always stay in Spanish. (Employer spec §1.5, §4,
 > See "Honest gaps" — do not quote latency, capacity, or voice quality
 > to a customer until measured (`docs/benchmarking.md`).
 
+## Bland alternative, self-hosted Vapi alternative, on-prem Retell alternative
+
+People usually search for a Bland alternative, a Vapi alternative
+self-hosted, or a Retell alternative on-prem for one reason: the call
+data has to stay in their building, or the per-minute bill has to stop
+growing with every call. This project is built for that case. It is
+not a drop-in replacement for any of the three today, and the table
+below says where it loses.
+
+|  | This project | Bland AI | Vapi | Retell AI |
+|---|---|---|---|---|
+| Where it runs | Your own machine, fully local | Cloud; Enterprise VPC / on-prem / air-gapped, price not public | Cloud only; on-prem not supported per vendor FAQ | Cloud; on-prem not listed on the pricing page (Enterprise dedicated server) |
+| Per-minute AI cost | $0. You pay hardware, electricity, and your own SIP trunk | $0.14/min Start, $0.12/min Build plus $299/mo platform; phone separate | $0.05/min hosting plus STT/LLM/TTS and telephony pass-through | $0.055/min voice infra plus LLM, voice, and telephony; calculator presets $0.105–$0.198/min |
+| Caller data location | Stays on your machine; no cloud AI APIs in the loop | Bland cloud, unless Enterprise on-prem | Vapi and model-provider infrastructure | Retell cloud |
+| Spanish voice | Spanish-first: female es-ES voice (Piper), licence-clean Kokoro `ef_dora` wired in; English/French secondary | Spanish listed among 40+ languages (vendor claim) | Spanish through provider voices, e.g. es-ES in the multilingual squad example | Spanish es-ES and es-419 listed (vendor claim) |
+| SIP / telephony | **Stub.** The adapter refuses explicitly; no real call has gone through this code yet | SIP trunks supported; warm/live transfers Enterprise-only | SIP and carrier import supported; transfers supported | SIP trunking supported; warm transfer with context |
+| Answers from your documents | RAG with citations; refuses when no source is found | Knowledge bases; citations Enterprise-only | Knowledge bases; no public citation guarantee | Knowledge bases; citations not public |
+| Source / licence | Open source (MIT for this codebase; component licences below) | Proprietary | Proprietary | Proprietary |
+
+Vendor rows come from public pricing and docs pages checked
+2026-12-15; full notes and source links are in
+[`benchmark/competitors.md`](benchmark/competitors.md). Prices change,
+so check the vendor page before quoting one.
+
+The honest trade: Bland, Vapi, and Retell answer real phone calls
+today, with mature telephony this project does not have yet. What
+they do not offer as a self-serve product is a voice agent where
+speech recognition, the LLM, retrieval, and speech synthesis all run
+on your hardware with no per-minute AI fee. On my own requirement-fit
+rubric for one employer spec that required exactly that, this build
+scored 75 against Bland's 67 — self-scored, not an independent
+benchmark (`benchmark/scorecard.md`). The test suite is 245 tests
+green, which proves module behaviour on synthetic data, not a
+deployable phone system. Read "Honest gaps" before planning around
+any of this.
+
 ## Architecture
 
 ```
